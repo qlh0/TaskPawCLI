@@ -100,6 +100,10 @@ class ExecutionStep:
     def effective_resources(self) -> set[str]:
         if self.resources:
             return normalize_resources(self.resources)
+        # A nested Plan owns its own DAG and can touch anything, so it is treated
+        # as a workspace-wide write unless the planner declared a narrower scope.
+        if self.mode == AgentRunMode.PLAN.value:
+            return {"workspace"}
         if self.type.upper() in _READ_ONLY_STEP_TYPES:
             return set()
         return {"workspace"}

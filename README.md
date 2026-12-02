@@ -403,6 +403,7 @@ Team 的 planner 同样被要求为每个步骤声明 `resources`，调度器按
 - 两个步骤写同一文件（或目录重叠、或声明 `workspace`）时，后一个等前一个结束再启动；
 - 只读步骤（`ANALYSIS`、`FILE_READ`、`VERIFICATION`、`PLANNING`）未声明资源时不加锁，可以并行；
 - 未声明资源的写步骤（`FILE_WRITE`、`COMMAND`）按 `workspace` 保守处理，会与其它步骤互斥；
+- 使用 `plan` 模式的步骤默认也按 `workspace` 处理（除非显式声明资源），因为它内部的子 DAG 可能写任意文件；
 - 并发上限取 worker 数量与 `max_parallel_tasks` 的较小值。
 
 ## Plan 历史：list / show / events

@@ -128,6 +128,19 @@ def test_read_only_steps_without_resources_stay_parallel(tmp_path, monkeypatch):
     assert counter["peak"] == 2
 
 
+def test_plan_mode_steps_default_to_workspace(tmp_path, monkeypatch):
+    orchestrator = _orchestrator(tmp_path, monkeypatch)
+    steps = [
+        ExecutionStep("step_1", "nested refactor", "ANALYSIS", [], mode="plan"),
+        ExecutionStep("step_2", "write docs", "FILE_WRITE", [], resources=["file:README.md"]),
+    ]
+
+    counter, _events = _run_steps(orchestrator, steps)
+
+    assert steps[0].effective_resources() == {"workspace"}
+    assert counter["peak"] == 1
+
+
 def test_parallel_cap_is_respected(tmp_path, monkeypatch):
     orchestrator = _orchestrator(tmp_path, monkeypatch, max_parallel=1)
     steps = [
