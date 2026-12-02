@@ -12,6 +12,7 @@ from typing import Any
 from taskpaw.agent.query import query
 from taskpaw.config import TaskPawConfig
 from taskpaw.llm.base import LlmClient
+from taskpaw.plan.models import normalize_resources, resources_conflict
 from taskpaw.prompt import PromptAssembler
 from taskpaw.skill import SkillContextBuffer
 from taskpaw.snapshot import SnapshotService
@@ -82,6 +83,9 @@ class AgentMessage:
         return cls(from_agent, role, content, AgentMessageType.ERROR, usage or Usage(), turns)
 
 
+_READ_ONLY_STEP_TYPES = frozenset({"FILE_READ", "ANALYSIS", "VERIFICATION", "PLANNING"})
+
+
 @dataclass(slots=True)
 class ExecutionStep:
     id: str
@@ -91,6 +95,14 @@ class ExecutionStep:
     mode: str = AgentRunMode.REACT.value
     result: str = ""
     status: StepStatus = StepStatus.PENDING
+    resources: list[str] = field(default_factory=list)
+
+    def effective_resources(self) -> set[str]:
+        if self.resources:
+            return normalize_resources(self.resources)
+        if self.type.upper() in _READ_ONLY_STEP_TYPES:
+            return set()
+        return {"workspace"}
 
     def with_result(self, result: str) -> ExecutionStep:
         return replace(self, result=result, status=StepStatus.COMPLETED)
@@ -258,8 +270,12 @@ class SubAgent:
         role_prompt = {
             AgentRole.PLANNER: (
                 "You are the Planner in a multi-agent workflow. Return only JSON with a "
-                "steps array. Each step needs id, description, type, dependencies, and optional "
-                'mode ("react" or "plan"). Use plan only when a worker needs its own nested DAG.'
+                "steps array. Each step needs id, description, type, dependencies; optional "
+                'mode ("react" or "plan") and resources. type is one of PLANNING, FILE_READ, '
+                "FILE_WRITE, COMMAND, ANALYSIS, VERIFICATION. resources lists the paths a "
+                'step writes, e.g. ["file:src/app.py", "dir:tests"]; declare it for '
+                "FILE_WRITE/COMMAND steps and omit it for read-only steps. Use mode plan only "
+                "when a worker needs its own nested DAG."
             ),
             AgentRole.WORKER: (
                 "You are the Worker in a multi-agent workflow. Execute only the assigned "
@@ -292,11 +308,12 @@ class AgentOrchestrator:
         self.config = config
         self.cwd = cwd
         self.approval_callback = approval_callback
+        self.worker_count = max(1, int(worker_count))
         self.default_worker_mode = _normalize_worker_mode(default_worker_mode)
         self.planner = self._subagent("planner", AgentRole.PLANNER)
         self.workers = [
             self._subagent(f"worker-{index}", AgentRole.WORKER)
-            for index in range(1, max(1, worker_count) + 1)
+            for index in range(1, self.worker_count + 1)
         ]
         self.reviewer = self._subagent("reviewer", AgentRole.REVIEWER)
         self.history: list[Message] = []
@@ -364,14 +381,39 @@ class AgentOrchestrator:
         for worker in self.workers:
             worker_queue.put_nowait(worker)
 
+        configured = int(self.config.plan.max_parallel_tasks)
+        limit = self.worker_count if configured <= 0 else min(self.worker_count, configured)
+        limit = max(1, limit)
+
         while True:
-            executable = self.get_executable_steps(steps)
-            if not executable:
+            ready = self.get_executable_steps(steps)
+            if not ready:
                 break
-            if len(executable) > 1:
+
+            in_flight: set[str] = set()
+            admitted: list[ExecutionStep] = []
+            blocked: list[ExecutionStep] = []
+            for step in ready:
+                if len(admitted) >= limit:
+                    break
+                step_resources = step.effective_resources()
+                if resources_conflict(step_resources, in_flight):
+                    blocked.append(step)
+                    continue
+                in_flight |= step_resources
+                admitted.append(step)
+            if not admitted:
+                break
+
+            if len(admitted) > 1:
+                events.append(
+                    event_factory(f"Parallel batch: {', '.join(step.id for step in admitted)}\n\n")
+                )
+            if blocked:
                 events.append(
                     event_factory(
-                        f"Parallel batch: {', '.join(step.id for step in executable)}\n\n"
+                        "Serialized by resource conflict: "
+                        f"{', '.join(step.id for step in blocked)}\n\n"
                     )
                 )
             await asyncio.gather(
@@ -382,7 +424,7 @@ class AgentOrchestrator:
                         retry_count,
                         worker_queue,
                     )
-                    for step in executable
+                    for step in admitted
                 )
             )
         return events
@@ -487,6 +529,7 @@ class AgentOrchestrator:
                             )
                         )
                     ),
+                    resources=_parse_resources(node.get("resources")),
                 )
             )
         for index, node in enumerate(nodes, start=1):
@@ -551,8 +594,10 @@ class AgentOrchestrator:
         lines = ["Execution plan:"]
         for step in steps:
             deps = ", ".join(step.dependencies) if step.dependencies else "none"
+            resources = ", ".join(step.resources) if step.resources else "none"
             lines.append(
-                f"- [{step.id}] {step.description} ({step.type}, mode: {step.mode}, deps: {deps})"
+                f"- [{step.id}] {step.description} "
+                f"({step.type}, mode: {step.mode}, deps: {deps}, resources: {resources})"
             )
         return "\n".join(lines)
 
@@ -620,6 +665,18 @@ def _preview(text: str, max_len: int = 160) -> str:
     if len(value) <= max_len:
         return value
     return value[: max_len - 3] + "..."
+
+
+def _parse_resources(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = [item.strip() for item in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value]
+    else:
+        return []
+    return [item for item in items if item]
 
 
 def _normalize_worker_mode(mode: str) -> str:

@@ -396,6 +396,15 @@ ReAct 循环由 `LoopGuard` 守护，避免死循环、空转和静默截断：
 - **并发上限**：`max_parallel_tasks` 控制同时运行的子任务数（默认 4，`0` 表示不限，`1` 表示串行）；
 - **不阻塞等待**：调度器只在任务入场时检查资源，不会让运行中的任务等锁，因此不存在死锁。
 
+## Team 模式：资源串行
+
+Team 的 planner 同样被要求为每个步骤声明 `resources`，调度器按"资源不重叠才并发"准入：
+
+- 两个步骤写同一文件（或目录重叠、或声明 `workspace`）时，后一个等前一个结束再启动；
+- 只读步骤（`ANALYSIS`、`FILE_READ`、`VERIFICATION`、`PLANNING`）未声明资源时不加锁，可以并行；
+- 未声明资源的写步骤（`FILE_WRITE`、`COMMAND`）按 `workspace` 保守处理，会与其它步骤互斥；
+- 并发上限取 worker 数量与 `max_parallel_tasks` 的较小值。
+
 ## Plan 历史：list / show / events
 
 每次 Plan 运行都会把计划、任务状态和关键事件写入 `~/.taskpaw/plans.db`（可用

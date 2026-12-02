@@ -4,6 +4,8 @@
 
 ### Added
 
+- Team 模式支持资源串行：planner 为步骤声明 `resources`，调度器按资源冲突准入，
+  写同一文件/目录的步骤自动排队，并发上限取 worker 数与 `max_parallel_tasks` 的较小值。
 - 代码库 RAG：按 AST 函数/类/方法切块，增量索引（文件哈希），FTS5 关键词 + 向量双路召回、
   RRF 融合；`search_code` 返回带行号范围的代码块，新增 `taskpaw index [--rebuild]`。
 - 长期记忆支持本地向量检索（可选）：fastembed + sqlite-vec，关键词与向量双路召回、
