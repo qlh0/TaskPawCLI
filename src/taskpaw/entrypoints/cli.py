@@ -43,6 +43,7 @@ from taskpaw.config import get_config_paths, load_config
 from taskpaw.entrypoints.repl import start_repl
 from taskpaw.llm import create_llm_client
 from taskpaw.mcp import load_mcp_server_specs, serve_http, serve_stdio, write_chrome_devtools_config
+from taskpaw.mcp.trust import trust_prompt
 from taskpaw.memory import MemoryManager, create_embedder
 from taskpaw.plan.store import PlanStore
 from taskpaw.rag import CodeIndex
@@ -307,7 +308,8 @@ def mcp_list(
         typer.echo("No MCP servers configured.")
         return
     for spec in specs.values():
-        target = spec.url or f"{spec.command} {' '.join(spec.args)}".strip()
+        preview = trust_prompt(spec, str(root))
+        target = " ".join([preview.target, *(repr(arg) for arg in preview.args)])
         typer.echo(f"{spec.name}\t{spec.type}\t{target}")
 
 
@@ -335,50 +337,50 @@ async def _run_prompt(
             err=True,
         )
         raise typer.Exit(1)
-    registry, manager = await build_tool_registry(config=config, cwd=cwd)
-    if manager and manager.last_errors:
-        for name, error in manager.last_errors.items():
-            typer.echo(f"MCP server {name} failed to load: {error}", err=True)
-    engine = QueryEngine(
-        llm_client=create_llm_client(config.llm),
-        tool_registry=registry,
-        config=config,
-        cwd=cwd,
-    )
-    try:
-        if mode == "plan":
-            result = await engine.plan_complete_async(prompt)
-        elif mode == "team":
-            result = await engine.team_complete_async(prompt, worker_mode=worker_mode)
-        else:
-            result = await engine.ask_complete_async(prompt)
-    except Exception as exc:  # noqa: BLE001 - CLI should report model/config errors cleanly
-        typer.echo(f"Fatal error: {exc}", err=True)
-        raise typer.Exit(1) from exc
-    if json_output:
-        typer.echo(
-            json.dumps(
-                {
-                    "text": result.text,
-                    "mode": mode,
-                    "worker_mode": worker_mode if mode == "team" else None,
-                    "turns": result.turns,
-                    "total_tokens": result.total_tokens,
-                    "usage": result.usage.to_dict(),
-                    "cost": result.cost,
-                    "stop_reason": result.stop_reason,
-                },
-                ensure_ascii=False,
-            )
+    async with build_tool_registry(config=config, cwd=cwd) as (registry, manager):
+        if manager and manager.last_errors:
+            for name, error in manager.last_errors.items():
+                typer.echo(f"MCP server {name} failed to load: {error}", err=True)
+        engine = QueryEngine(
+            llm_client=create_llm_client(config.llm),
+            tool_registry=registry,
+            config=config,
+            cwd=cwd,
         )
-    else:
-        typer.echo(result.text)
-        if result.stop_reason != "end_turn":
+        try:
+            if mode == "plan":
+                result = await engine.plan_complete_async(prompt)
+            elif mode == "team":
+                result = await engine.team_complete_async(prompt, worker_mode=worker_mode)
+            else:
+                result = await engine.ask_complete_async(prompt)
+        except Exception as exc:  # noqa: BLE001 - CLI should report model/config errors cleanly
+            typer.echo(f"Fatal error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        if json_output:
             typer.echo(
-                f"[guard] stopped early: {result.stop_reason} — the answer above may be "
-                "incomplete. Re-run with a higher turn budget or a narrower request.",
-                err=True,
+                json.dumps(
+                    {
+                        "text": result.text,
+                        "mode": mode,
+                        "worker_mode": worker_mode if mode == "team" else None,
+                        "turns": result.turns,
+                        "total_tokens": result.total_tokens,
+                        "usage": result.usage.to_dict(),
+                        "cost": result.cost,
+                        "stop_reason": result.stop_reason,
+                    },
+                    ensure_ascii=False,
+                )
             )
+        else:
+            typer.echo(result.text)
+            if result.stop_reason != "end_turn":
+                typer.echo(
+                    f"[guard] stopped early: {result.stop_reason} — the answer above may be "
+                    "incomplete. Re-run with a higher turn budget or a narrower request.",
+                    err=True,
+                )
 
 
 @app.command("index")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 
 from taskpaw.agent.agent import Agent
 from taskpaw.agent.orchestrator import AgentOrchestrator
@@ -10,6 +11,7 @@ from taskpaw.llm.base import LlmClient
 from taskpaw.prompt import PromptAssembler
 from taskpaw.tools.registry import ToolRegistry
 from taskpaw.types import Message, QueryResult, Usage
+from taskpaw.web.state import SessionSafety
 
 
 class QueryEngine:
@@ -21,12 +23,14 @@ class QueryEngine:
         config: TaskPawConfig,
         cwd: str,
         approval_callback=None,
+        security: SessionSafety | None = None,
     ):
         self.llm_client = llm_client
         self.tool_registry = tool_registry
         self.config = config
         self.cwd = cwd
         self.approval_callback = approval_callback
+        self.security = security
         self.system_prompt = PromptAssembler(
             config=config,
             cwd=cwd,
@@ -43,10 +47,12 @@ class QueryEngine:
             cwd=self.cwd,
             config=self.config,
             approval_callback=self.approval_callback,
+            security=self.security,
+            history=history,
         )
-        agent.history = list(history or [])
-        async for event in agent.run(message):
-            yield event
+        async with aclosing(agent.run(message)) as events:
+            async for event in events:
+                yield event
 
     async def plan(self, message: str):
         agent = PlanExecuteAgent(
@@ -55,9 +61,11 @@ class QueryEngine:
             config=self.config,
             cwd=self.cwd,
             approval_callback=self.approval_callback,
+            security=self.security,
         )
-        async for event in agent.run(message):
-            yield event
+        async with aclosing(agent.run(message)) as events:
+            async for event in events:
+                yield event
 
     async def team(self, message: str, *, worker_mode: str = "react"):
         orchestrator = AgentOrchestrator(
@@ -67,9 +75,11 @@ class QueryEngine:
             cwd=self.cwd,
             approval_callback=self.approval_callback,
             default_worker_mode=worker_mode,
+            security=self.security,
         )
-        async for event in orchestrator.run(message):
-            yield event
+        async with aclosing(orchestrator.run(message)) as events:
+            async for event in events:
+                yield event
 
     async def ask_complete_async(
         self,
@@ -82,17 +92,18 @@ class QueryEngine:
         usage = Usage()
         cost = {}
         stop_reason = "end_turn"
-        async for event in self.ask(message, history):
-            if event.get("type") == "text_delta":
-                text += str(event.get("text") or "")
-            elif event.get("type") == "error":
-                raise event["error"]
-            elif event.get("type") == "done":
-                tokens = int(event.get("total_tokens") or 0)
-                turns = int(event.get("total_turns") or 0)
-                usage = Usage.from_mapping(event.get("usage") or {})
-                cost = dict(event.get("cost") or {})
-                stop_reason = str(event.get("stop_reason") or "end_turn")
+        async with aclosing(self.ask(message, history)) as task_events:
+            async for event in task_events:
+                if event.get("type") == "text_delta":
+                    text += str(event.get("text") or "")
+                elif event.get("type") == "error":
+                    raise event["error"]
+                elif event.get("type") == "done":
+                    tokens = int(event.get("total_tokens") or 0)
+                    turns = int(event.get("total_turns") or 0)
+                    usage = Usage.from_mapping(event.get("usage") or {})
+                    cost = dict(event.get("cost") or {})
+                    stop_reason = str(event.get("stop_reason") or "end_turn")
         return QueryResult(
             text=text,
             total_tokens=tokens,
@@ -124,17 +135,18 @@ class QueryEngine:
         usage = Usage()
         cost = {}
         stop_reason = "end_turn"
-        async for event in events:
-            if event.get("type") == "text_delta":
-                text += str(event.get("text") or "")
-            elif event.get("type") == "error":
-                raise event["error"]
-            elif event.get("type") == "done":
-                tokens += int(event.get("total_tokens") or 0)
-                turns += int(event.get("total_turns") or 0)
-                usage = usage + Usage.from_mapping(event.get("usage") or {})
-                cost = dict(event.get("cost") or cost)
-                stop_reason = str(event.get("stop_reason") or stop_reason)
+        async with aclosing(events) as task_events:
+            async for event in task_events:
+                if event.get("type") == "text_delta":
+                    text += str(event.get("text") or "")
+                elif event.get("type") == "error":
+                    raise event["error"]
+                elif event.get("type") == "done":
+                    tokens += int(event.get("total_tokens") or 0)
+                    turns += int(event.get("total_turns") or 0)
+                    usage = usage + Usage.from_mapping(event.get("usage") or {})
+                    cost = dict(event.get("cost") or cost)
+                    stop_reason = str(event.get("stop_reason") or stop_reason)
         return QueryResult(
             text=text,
             total_tokens=tokens,

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
 
+from taskpaw.plan.dependencies import DependencyCycleError, dependency_order
+
 
 class TaskType(StrEnum):
     PLANNING = "PLANNING"
@@ -154,29 +156,14 @@ class ExecutionPlan:
         return [task for task in self.tasks.values() if task.is_executable(self.tasks)]
 
     def compute_execution_order(self) -> bool:
-        order: list[str] = []
-        visited: set[str] = set()
-        visiting: set[str] = set()
-
-        def visit(task: Task) -> bool:
-            if task.id in visiting:
-                return False
-            if task.id in visited:
-                return True
-            visiting.add(task.id)
-            for dep_id in task.dependencies:
-                dep = self.tasks.get(dep_id)
-                if dep and not visit(dep):
-                    return False
-            visiting.remove(task.id)
-            visited.add(task.id)
-            order.append(task.id)
-            return True
-
-        for task in self.tasks.values():
-            if task.id not in visited and not visit(task):
-                return False
-        self._execution_order = order
+        graph = {
+            task_id: [dep_id for dep_id in task.dependencies if dep_id in self.tasks]
+            for task_id, task in self.tasks.items()
+        }
+        try:
+            self._execution_order = dependency_order(graph)
+        except DependencyCycleError:
+            return False
         return True
 
     def execution_order(self) -> list[str]:

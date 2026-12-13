@@ -14,7 +14,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.styles import Style
 from rich.console import Console
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from taskpaw import __version__
@@ -29,6 +29,7 @@ from taskpaw.llm.model_profiles import (
     CustomModelStore,
     ModelProfile,
 )
+from taskpaw.mcp.trust import TrustPrompt
 from taskpaw.memory import MemoryManager, create_embedder
 from taskpaw.plan import ExecutionPlan, PlanDecision
 from taskpaw.policy import AuditLog
@@ -103,108 +104,110 @@ async def start_repl(cwd: str, config: TaskPawConfig) -> None:
     permission_mode = PermissionModeController(config)
     # Interactive sessions confirm the plan before a single task runs.
     config.plan.require_approval = True
-    registry, mcp_manager = await build_tool_registry(config=config, cwd=cwd)
-    client = create_llm_client(config.llm)
-    system_prompt = PromptAssembler(
-        config=config,
-        cwd=cwd,
-        tool_names=registry.list_names(),
-        model=client.model_name,
-        provider=client.provider_name,
-    ).build_static()
-    tool_count = len(registry.list_names())
-    mcp_server_count = _count_mcp_servers(mcp_manager)
-    skill_count = len(SkillRegistry(cwd).list())
-    agents_file_count = _count_named_files(cwd, "AGENTS.md")
-    renderer = RichRenderer(context_window=client.max_context_window)
-    renderer.banner(
-        model=client.model_name,
-        provider=client.provider_name,
-        cwd=cwd,
-        tools=tool_count,
-        version=__version__,
-        api_key_configured=bool(config.llm.api_key),
-        mcp_servers=mcp_server_count,
-        skills=skill_count,
-        agents_files=agents_file_count,
-        hitl_mode=config.policy.hitl_mode,
-    )
-    if mcp_manager:
-        for name, error in mcp_manager.last_errors.items():
-            console.print(
-                f"MCP server {name} failed to load: {error}", style="yellow", markup=False
-            )
-    agent = Agent(
-        llm_client=client,
-        tool_registry=registry,
-        system_prompt=system_prompt,
-        cwd=cwd,
-        config=config,
-        approval_callback=lambda request: _approval_prompt(request, console, permission_mode),
-        plan_approval_callback=lambda plan: _plan_approval_prompt(plan, console),
-    )
-
-    history_path = Path.home() / ".taskpaw" / "history" / "prompt_history.txt"
-    history_path.parent.mkdir(parents=True, exist_ok=True)
-    session = PromptSession(
-        message=lambda: _prompt_message(
+    async with build_tool_registry(
+        config=config, cwd=cwd, trust_callback=lambda request: _confirm_mcp_trust(request, console)
+    ) as (registry, mcp_manager):
+        client = create_llm_client(config.llm)
+        system_prompt = PromptAssembler(
+            config=config,
             cwd=cwd,
-            model=agent.llm_client.model_name,
+            tool_names=registry.list_names(),
+            model=client.model_name,
+            provider=client.provider_name,
+        ).build_static()
+        tool_count = len(registry.list_names())
+        mcp_server_count = _count_mcp_servers(mcp_manager)
+        skill_count = len(SkillRegistry(cwd).list())
+        agents_file_count = _count_named_files(cwd, "AGENTS.md")
+        renderer = RichRenderer(context_window=client.max_context_window)
+        renderer.banner(
+            model=client.model_name,
+            provider=client.provider_name,
+            cwd=cwd,
             tools=tool_count,
-            agents_files=agents_file_count,
+            version=__version__,
+            api_key_configured=bool(config.llm.api_key),
             mcp_servers=mcp_server_count,
             skills=skill_count,
-            stats=renderer.toolbar_status(),
-            permission_mode=permission_mode.mode,
-        ),
-        history=FileHistory(str(history_path)),
-        completer=WordCompleter(SLASH_COMMANDS, ignore_case=True),
-        placeholder=[("class:placeholder", "Type your message or @path/to/file")],
-        style=Style.from_dict(
-            {
-                "prompt": "bold #ffffff bg:#262626",
-                "placeholder": "#9a9a9a bg:#262626",
-                "prompt.dim": "#a3a3a3 bg:#000000",
-                "prompt.count.agents": "bold #22d3ee bg:#000000",
-                "prompt.count.mcp": "bold #c084fc bg:#000000",
-                "prompt.count.skills": "bold #facc15 bg:#000000",
-                "prompt.tools": "bold #22d3ee bg:#000000",
-                "toolbar.model": "noreverse bold #ffffff bg:#000000",
-                "toolbar.ctx.bar": "noreverse #22c55e bg:#000000",
-                "toolbar.ctx.value": "noreverse #ffffff bg:#000000",
-                "toolbar.cwd.value": "noreverse #c084fc bg:#000000",
-                "toolbar.mode.default": "noreverse bold #22c55e bg:#000000",
-                "toolbar.mode.auto": "noreverse bold #f59e0b bg:#000000",
-                "toolbar.gap": "noreverse #ffffff bg:#000000",
-            }
-        ),
-        key_bindings=_permission_key_bindings(permission_mode),
-    )
+            agents_files=agents_file_count,
+            hitl_mode=config.policy.hitl_mode,
+        )
+        if mcp_manager:
+            for name, error in mcp_manager.last_errors.items():
+                console.print(
+                    f"MCP server {name} failed to load: {error}", style="yellow", markup=False
+                )
+        agent = Agent(
+            llm_client=client,
+            tool_registry=registry,
+            system_prompt=system_prompt,
+            cwd=cwd,
+            config=config,
+            approval_callback=lambda request: _approval_prompt(request, console, permission_mode),
+            plan_approval_callback=lambda plan: _plan_approval_prompt(plan, console),
+        )
 
-    while True:
-        try:
-            user_input = await session.prompt_async()
-        except (EOFError, KeyboardInterrupt):
-            console.print()
-            return
-        message = user_input.strip()
-        if not message:
-            continue
-        if message.startswith("/"):
-            should_exit = await _handle_slash(
-                message,
-                console,
-                cwd,
-                config,
-                agent,
-                registry,
-                permission_mode,
-                renderer,
-            )
-            if should_exit:
+        history_path = Path.home() / ".taskpaw" / "history" / "prompt_history.txt"
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        session = PromptSession(
+            message=lambda: _prompt_message(
+                cwd=cwd,
+                model=agent.llm_client.model_name,
+                tools=tool_count,
+                agents_files=agents_file_count,
+                mcp_servers=mcp_server_count,
+                skills=skill_count,
+                stats=renderer.toolbar_status(),
+                permission_mode=permission_mode.mode,
+            ),
+            history=FileHistory(str(history_path)),
+            completer=WordCompleter(SLASH_COMMANDS, ignore_case=True),
+            placeholder=[("class:placeholder", "Type your message or @path/to/file")],
+            style=Style.from_dict(
+                {
+                    "prompt": "bold #ffffff bg:#262626",
+                    "placeholder": "#9a9a9a bg:#262626",
+                    "prompt.dim": "#a3a3a3 bg:#000000",
+                    "prompt.count.agents": "bold #22d3ee bg:#000000",
+                    "prompt.count.mcp": "bold #c084fc bg:#000000",
+                    "prompt.count.skills": "bold #facc15 bg:#000000",
+                    "prompt.tools": "bold #22d3ee bg:#000000",
+                    "toolbar.model": "noreverse bold #ffffff bg:#000000",
+                    "toolbar.ctx.bar": "noreverse #22c55e bg:#000000",
+                    "toolbar.ctx.value": "noreverse #ffffff bg:#000000",
+                    "toolbar.cwd.value": "noreverse #c084fc bg:#000000",
+                    "toolbar.mode.default": "noreverse bold #22c55e bg:#000000",
+                    "toolbar.mode.auto": "noreverse bold #f59e0b bg:#000000",
+                    "toolbar.gap": "noreverse #ffffff bg:#000000",
+                }
+            ),
+            key_bindings=_permission_key_bindings(permission_mode),
+        )
+
+        while True:
+            try:
+                user_input = await session.prompt_async()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
                 return
-            continue
-        await _run_agent(agent, renderer, message)
+            message = user_input.strip()
+            if not message:
+                continue
+            if message.startswith("/"):
+                should_exit = await _handle_slash(
+                    message,
+                    console,
+                    cwd,
+                    config,
+                    agent,
+                    registry,
+                    permission_mode,
+                    renderer,
+                )
+                if should_exit:
+                    return
+                continue
+            await _run_agent(agent, renderer, message)
 
 
 async def _run_agent(agent: Agent, renderer: RichRenderer, message: str) -> None:
@@ -296,6 +299,7 @@ async def _handle_slash(
                 config=config,
                 cwd=cwd,
                 approval_callback=agent.approval_callback,
+                security=agent.security,
                 plan_approval_callback=lambda plan: _plan_approval_prompt(plan, console),
             )
             await _run_events(
@@ -318,6 +322,8 @@ async def _handle_slash(
                 config=config,
                 cwd=cwd,
                 approval_callback=agent.approval_callback,
+                security=agent.security,
+                plan_approval_callback=lambda plan: _plan_approval_prompt(plan, console),
                 default_worker_mode=worker_mode,
             )
             await _run_events(
@@ -685,11 +691,14 @@ def _approval_prompt(
 ) -> str:
     if not sys.stdin.isatty():
         return "deny"
+    console.print("Approval required", style="yellow")
+    if "task_policy_expansion" in request.get("approval_reasons", ()):
+        console.print("This approval extends the current task to this tool and these arguments.")
     console.print(
-        f"[yellow]Approval required[/yellow] {request['tool_name']} "
-        f"({request['danger_level']})\n{request['input']}"
+        f"{request['tool_name']} ({request['danger_level']})\n{request['input']!r}", markup=False,
     )
-    answer = Prompt.ask("Approve?", choices=["y", "n", "a", "s"], default="n")
+    choices = ["y", "n", "s"] if request.get("security_required") else ["y", "n", "a", "s"]
+    answer = Prompt.ask("Approve?", choices=choices, default="n")
     if answer == "a":
         permission_mode.set("auto")
         return "approve"
@@ -698,6 +707,23 @@ def _approval_prompt(
     if answer == "s":
         return "skip"
     return "deny"
+
+
+def _confirm_mcp_trust(request: TrustPrompt, console: Console) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    console.print(
+        f"MCP server {request.name!r} ({request.transport!r})\n"
+        f"Endpoint or command: {request.target!r}\n"
+        f"Arguments: {request.args!r}\n"
+        f"Working directory: {request.cwd!r}\n"
+        f"Environment keys: {request.env_keys!r}\n"
+        f"HTTP header names: {request.header_keys!r}",
+        markup=False, highlight=False,
+    )
+    return Confirm.ask(
+        "Trust this MCP server and save the decision?", default=False, console=console
+    )
 
 
 def _count_mcp_servers(manager: Any) -> int:

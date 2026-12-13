@@ -5,11 +5,13 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import aclosing
 from dataclasses import asdict
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from taskpaw.agent import QueryEngine
 from taskpaw.bootstrap import build_tool_registry
@@ -17,6 +19,7 @@ from taskpaw.config import TaskPawConfig
 from taskpaw.llm import create_llm_client
 from taskpaw.runtime.tasks import TASK_MODES, DurableTaskManager, TaskRecord
 from taskpaw.types import Message
+from taskpaw.web.state import SessionSafety
 
 
 class TaskCanceledError(RuntimeError):
@@ -44,6 +47,8 @@ class RuntimeApiServer:
         )
         self.workers = workers
         self._stop = threading.Event()
+        self._safety_lock = threading.Lock()
+        self._thread_safety: WeakValueDictionary[str, SessionSafety] = WeakValueDictionary()
         self._ensure_schema()
 
     def serve_forever(self) -> None:
@@ -144,41 +149,45 @@ class RuntimeApiServer:
         self._ensure_llm_key()
         mode = _validate_mode(mode)
         self._append_event(thread_id, "turn.started", {"message": message, "mode": mode})
-        registry, _manager = await build_tool_registry(config=self.config, cwd=self.cwd)
-        engine = QueryEngine(
-            llm_client=create_llm_client(self.config.llm),
-            tool_registry=registry,
-            config=self.config,
-            cwd=self.cwd,
-        )
-        history = self._thread_history(thread_id) if mode == "react" else []
-        text = ""
-        events = _engine_events(engine, mode, message, history=history)
-        total_tokens = 0
-        async for event in events:
-            event_type = str(event.get("type"))
-            if event_type == "text_delta":
-                text += str(event.get("text") or "")
-                self._append_event(thread_id, "message.delta", {"text": event.get("text") or ""})
-            elif event_type in {"tool_call", "tool_result", "error", "done"}:
-                self._append_event(thread_id, event_type, _jsonable(event))
-                if event_type == "error":
-                    raise event["error"]
-                if event_type == "done":
-                    total_tokens = int(event.get("total_tokens") or 0)
-        self._append_thread_message(thread_id, "user", message)
-        self._append_thread_message(thread_id, "assistant", text)
-        self._append_event(
-            thread_id,
-            "turn.completed",
-            {"text": text, "mode": mode, "total_tokens": total_tokens},
-        )
-        return {
-            "thread_id": thread_id,
-            "text": text,
-            "mode": mode,
-            "total_tokens": total_tokens,
-        }
+        async with build_tool_registry(config=self.config, cwd=self.cwd) as (registry, _manager):
+            engine = QueryEngine(
+                llm_client=create_llm_client(self.config.llm),
+                tool_registry=registry,
+                config=self.config,
+                cwd=self.cwd,
+                security=self._session_safety(thread_id),
+            )
+            history = self._thread_history(thread_id) if mode == "react" else []
+            text = ""
+            events = _engine_events(engine, mode, message, history=history)
+            total_tokens = 0
+            async with aclosing(events):
+                async for event in events:
+                    event_type = str(event.get("type"))
+                    if event_type == "text_delta":
+                        text += str(event.get("text") or "")
+                        self._append_event(
+                            thread_id, "message.delta", {"text": event.get("text") or ""}
+                        )
+                    elif event_type in {"tool_call", "tool_result", "error", "done"}:
+                        self._append_event(thread_id, event_type, _jsonable(event))
+                        if event_type == "error":
+                            raise event["error"]
+                        if event_type == "done":
+                            total_tokens = int(event.get("total_tokens") or 0)
+            self._append_thread_message(thread_id, "user", message)
+            self._append_thread_message(thread_id, "assistant", text)
+            self._append_event(
+                thread_id,
+                "turn.completed",
+                {"text": text, "mode": mode, "total_tokens": total_tokens},
+            )
+            return {
+                "thread_id": thread_id,
+                "text": text,
+                "mode": mode,
+                "total_tokens": total_tokens,
+            }
 
     def _worker_loop(self, worker_id: str) -> None:
         while not self._stop.is_set():
@@ -220,22 +229,25 @@ class RuntimeApiServer:
         self._ensure_llm_key()
         if self.task_manager.is_canceled(task.id):
             raise TaskCanceledError(task.id)
-        registry, _manager = await build_tool_registry(config=self.config, cwd=self.cwd)
-        engine = QueryEngine(
-            llm_client=create_llm_client(self.config.llm),
-            tool_registry=registry,
-            config=self.config,
-            cwd=self.cwd,
-        )
-        text = ""
-        async for event in _engine_events(engine, task.mode, task.prompt):
-            if self.task_manager.is_canceled(task.id):
-                raise TaskCanceledError(task.id)
-            if event.get("type") == "text_delta":
-                text += str(event.get("text") or "")
-            elif event.get("type") == "error":
-                raise event["error"]
-        return text
+        async with build_tool_registry(config=self.config, cwd=self.cwd) as (registry, _manager):
+            engine = QueryEngine(
+                llm_client=create_llm_client(self.config.llm),
+                tool_registry=registry,
+                config=self.config,
+                cwd=self.cwd,
+                security=SessionSafety(has_external_content=task.attempts > 1,
+                                       web_budget_unknown=task.attempts > 1),
+            )
+            text = ""
+            async with aclosing(_engine_events(engine, task.mode, task.prompt)) as events:
+                async for event in events:
+                    if self.task_manager.is_canceled(task.id):
+                        raise TaskCanceledError(task.id)
+                    if event.get("type") == "text_delta":
+                        text += str(event.get("text") or "")
+                    elif event.get("type") == "error":
+                        raise event["error"]
+            return text
 
     def _ensure_llm_key(self) -> None:
         if not self.config.llm.api_key:
@@ -255,8 +267,30 @@ class RuntimeApiServer:
                 "insert into threads(id, created_at) values (?, ?)",
                 (thread_id, datetime.now(UTC).isoformat()),
             )
+            conn.execute("insert into thread_safety values (?, 0)", (thread_id,))
         self._append_event(thread_id, "thread.created", {"id": thread_id})
         return thread_id
+
+    def _session_safety(self, thread_id: str) -> SessionSafety:
+        with self._safety_lock:
+            current = self._thread_safety.get(thread_id)
+            if current is not None:
+                return current
+            with self._connect() as conn:
+                row = conn.execute(
+                    "select has_external from thread_safety where thread_id = ?", (thread_id,),
+                ).fetchone()
+
+            def persist() -> None:
+                with self._connect() as conn:
+                    conn.execute(
+                        "insert or replace into thread_safety values (?, 1)", (thread_id,),
+                    )
+
+            # Older threads have no trustworthy provenance.
+            current = SessionSafety(row is None or bool(row[0]), on_external=persist)
+            self._thread_safety[thread_id] = current
+            return current
 
     def _append_event(self, thread_id: str, event_type: str, payload: dict[str, Any]) -> None:
         with self._connect() as conn:
@@ -319,6 +353,10 @@ class RuntimeApiServer:
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute(
+                "create table if not exists thread_safety "
+                "(thread_id text primary key, has_external integer not null)"
+            )
             conn.execute(
                 """
                 create table if not exists threads (

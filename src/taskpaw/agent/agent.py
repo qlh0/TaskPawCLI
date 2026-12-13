@@ -15,7 +15,7 @@ progress incrementally.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from typing import Any, Literal
 
 from taskpaw.agent.orchestrator import AgentOrchestrator
@@ -23,11 +23,13 @@ from taskpaw.agent.plan_execute import PlanExecuteAgent
 from taskpaw.agent.query import query as _query
 from taskpaw.config import TaskPawConfig
 from taskpaw.llm.base import LlmClient
+from taskpaw.policy.task_policy import TaskPolicy, initialize_task_policy
 from taskpaw.prompt import PromptAssembler
 from taskpaw.skill import SkillContextBuffer
 from taskpaw.snapshot import SnapshotService
 from taskpaw.tools.registry import ToolRegistry
 from taskpaw.types import Message, QueryResult, Usage
+from taskpaw.web.state import SessionSafety
 
 AgentMode = Literal["react", "plan", "team"]
 
@@ -66,6 +68,8 @@ class Agent:
         max_turns: int | None = None,
         max_plan_depth: int = 1,
         plan_approval_callback: Callable | None = None,
+        security: SessionSafety | None = None,
+        history: list[Message] | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -91,7 +95,11 @@ class Agent:
         )
 
         # Conversation state.
-        self.history: list[Message] = []
+        self._history = (
+            list(history or []) if security is not None
+            else [item.from_imported_history() for item in history or ()]
+        )
+        self.security = security if security is not None else SessionSafety(bool(history))
         self.skill_context_buffer = SkillContextBuffer()
 
         # Accumulated usage / cost across all turns of the session.
@@ -136,14 +144,15 @@ class Agent:
             snapshot.create("pre-turn")
 
         try:
+            task_policy = await initialize_task_policy(self.llm_client, self.tool_registry, message)
             if self.mode == "plan":
-                async for event in self._run_plan(message):
-                    yield event
+                events = self._run_plan(message, task_policy)
             elif self.mode == "team":
-                async for event in self._run_team(message):
-                    yield event
+                events = self._run_team(message, task_policy)
             else:
-                async for event in self._run_react(message):
+                events = self._run_react(message, task_policy)
+            async with aclosing(events):
+                async for event in events:
                     yield event
         finally:
             with suppress(Exception):
@@ -184,16 +193,29 @@ class Agent:
 
     def clear_history(self) -> None:
         """Reset conversation history and skill context buffer."""
-        self.history = []
+        self._history = []
+        self.security = SessionSafety()
         self.skill_context_buffer.clear()
         self.last_usage = Usage()
         self.last_cost = {}
+
+    @property
+    def history(self) -> list[Message]:
+        return self._history
+
+    @history.setter
+    def history(self, imported: list[Message]) -> None:
+        self._history = [item.from_imported_history() for item in imported]
+        if imported:
+            self.security.mark_external()
 
     # ------------------------------------------------------------------
     # Mode runners
     # ------------------------------------------------------------------
 
-    async def _run_react(self, message: str) -> AsyncIterator[dict[str, Any]]:
+    async def _run_react(
+        self, message: str, task_policy: TaskPolicy | None
+    ) -> AsyncIterator[dict[str, Any]]:
         """Standard ReAct loop (the default and most common mode).
 
         The loop itself lives in :func:`taskpaw.agent.query.query` so that every
@@ -210,15 +232,20 @@ class Agent:
             config=self.config,
             approval_callback=self.approval_callback,
             skill_context_buffer=self.skill_context_buffer,
+            security=self.security,
+            web_task=self.security.start_web_task(message, self.config),
+            task_policy=task_policy,
             max_turns=self.max_turns if self._max_turns_explicit else None,
         ):
             if event.get("type") == "done":
-                self.history = list(event.get("messages") or [])
+                self._history = list(event.get("messages") or [])
                 self.last_usage = Usage.from_mapping(event.get("usage") or {})
                 self.last_cost = dict(event.get("cost") or {})
             yield event
 
-    async def _run_plan(self, message: str) -> AsyncIterator[dict[str, Any]]:
+    async def _run_plan(
+        self, message: str, task_policy: TaskPolicy | None
+    ) -> AsyncIterator[dict[str, Any]]:
         """Plan-then-execute mode: the planner creates a DAG, then workers run it."""
         agent = PlanExecuteAgent(
             llm_client=self.llm_client,
@@ -228,17 +255,22 @@ class Agent:
             approval_callback=self.approval_callback,
             max_task_turns=self.max_turns,
             plan_approval_callback=self.plan_approval_callback,
+            task_policy=task_policy,
+            security=self.security,
         )
         agent.history = list(self.history)
 
-        async for event in agent.run(message):
-            if event.get("type") == "done":
-                self.history = list(event.get("messages") or [])
-                self.last_usage = Usage.from_mapping(event.get("usage") or {})
-                self.last_cost = dict(event.get("cost") or {})
-            yield event
+        async with aclosing(agent.run(message)) as events:
+            async for event in events:
+                if event.get("type") == "done":
+                    self._history = list(event.get("messages") or [])
+                    self.last_usage = Usage.from_mapping(event.get("usage") or {})
+                    self.last_cost = dict(event.get("cost") or {})
+                yield event
 
-    async def _run_team(self, message: str) -> AsyncIterator[dict[str, Any]]:
+    async def _run_team(
+        self, message: str, task_policy: TaskPolicy | None
+    ) -> AsyncIterator[dict[str, Any]]:
         """Multi-agent team mode: planner → parallel workers → reviewer."""
         orchestrator = AgentOrchestrator(
             llm_client=self.llm_client,
@@ -246,14 +278,18 @@ class Agent:
             config=self.config,
             cwd=self.cwd,
             approval_callback=self.approval_callback,
+            plan_approval_callback=self.plan_approval_callback,
+            task_policy=task_policy,
             default_worker_mode="react",
+            security=self.security,
         )
-        async for event in orchestrator.run(message):
-            if event.get("type") == "done":
-                self.history = list(event.get("messages") or [])
-                self.last_usage = Usage.from_mapping(event.get("usage") or {})
-                self.last_cost = dict(event.get("cost") or {})
-            yield event
+        async with aclosing(orchestrator.run(message)) as events:
+            async for event in events:
+                if event.get("type") == "done":
+                    self._history = list(event.get("messages") or [])
+                    self.last_usage = Usage.from_mapping(event.get("usage") or {})
+                    self.last_cost = dict(event.get("cost") or {})
+                yield event
 
     # ------------------------------------------------------------------
     # Configuration helpers

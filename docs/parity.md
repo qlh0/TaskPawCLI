@@ -46,6 +46,9 @@ This file tracks the Python port against the existing Java and TypeScript implem
   - ReAct loop with text/thinking/tool-call/tool-result/done events
   - Plan-and-Execute agent with Planner-generated DAG, dependency ordering, and parallel executable batches
   - Multi-Agent orchestrator with Planner, Worker, Reviewer, dependency scheduling, parallel workers, review approval parsing, bounded retry, and per-worker `react|plan` mode
+  - Team plans reject unknown dependencies and dependency cycles before any worker starts
+  - Team dynamically fills available worker slots after each step finishes, sharing resource admission with Plan and unlocking dependencies only after review approval
+  - Team steps require acceptance criteria. ReAct and nested Plan workers submit structured deliveries for fail-closed, tool-free review with separate worker and reviewer retry budgets.
   - isolated Skill context per SubAgent and per parallel Plan task
   - SDK entrypoint with ReAct, Plan-and-Execute, and Multi-Agent methods
   - pre/post side-history snapshots around Agent runs

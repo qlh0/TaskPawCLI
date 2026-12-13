@@ -126,6 +126,27 @@ class FakeClient:
         yield {"type": "message_end", "stop_reason": "end_turn"}
 
 
+def test_plan_with_existing_results_fails_closed_for_unknown_provenance(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    config = load_config(project_root=tmp_path, env={})
+    config.plan.verify_tasks = False
+    registry = ToolRegistry()
+    registry.register_all(get_builtin_tools())
+    runner = PlanExecuteAgent(
+        llm_client=FakeClient(), tool_registry=registry, config=config, cwd=str(tmp_path),
+    )
+    plan = ExecutionPlan(id="restored", goal="Continue stored work")
+    previous = Task("previous", "previous task", TaskType.ANALYSIS)
+    previous.mark_completed("historical content with unknown provenance")
+    plan.add_task(previous)
+
+    async def run():
+        return [event async for event in runner._execute_plan(plan)]
+
+    asyncio.run(run())
+    assert runner.security.has_external_content and runner._web_task.budget_unknown
+
+
 class ParallelPlanClient(FakeClient):
     def __init__(self):
         self.current_concurrency = 0

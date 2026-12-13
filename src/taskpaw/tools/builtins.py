@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+from dataclasses import asdict
 from typing import Any
 
 from taskpaw.memory import (
@@ -17,7 +19,12 @@ from taskpaw.snapshot import SnapshotService
 from taskpaw.tools import file_ops as fops
 from taskpaw.tools.base import Tool, ToolContext, ToolResult, object_schema
 from taskpaw.tools.file_ops import FileOpResult
-from taskpaw.web import fetch_url, search_web
+from taskpaw.web import search_web
+from taskpaw.web.fetch import display_content, fetch_page
+from taskpaw.web.security import NetworkPolicyError
+from taskpaw.web.state import WebTask
+
+_LOG = logging.getLogger(__name__)
 
 
 def get_builtin_tools() -> list[Tool]:
@@ -231,25 +238,27 @@ def get_builtin_tools() -> list[Tool]:
             parameters=object_schema(
                 {
                     "query": {"type": "string", "description": "Search query"},
-                    "max_results": {"type": "number", "description": "Maximum result count"},
+                    "max_results": {"type": "integer", "description": "Maximum result count"},
                 },
                 ["query"],
             ),
             required_keys=["query"],
             handler=_web_search,
+            external_source="web_search",
         ),
         Tool(
             name="web_fetch",
-            description="Fetch a public HTTP/HTTPS page and return readable text.",
+            description="Fetch an authorized public HTTP/HTTPS URL and return Markdown or text.",
             parameters=object_schema(
                 {
                     "url": {"type": "string", "description": "URL to fetch"},
-                    "max_length": {"type": "number", "description": "Maximum returned characters"},
+                    "max_length": {"type": "integer", "description": "Maximum returned characters"},
                 },
                 ["url"],
             ),
             required_keys=["url"],
             handler=_web_fetch,
+            external_source="web_fetch",
         ),
         Tool(
             name="save_memory",
@@ -276,6 +285,7 @@ def get_builtin_tools() -> list[Tool]:
             ),
             required_keys=["content"],
             handler=_save_memory,
+            memory_write=True,
             is_read_only=False,
             is_concurrency_safe=False,
             danger_level="medium",
@@ -310,6 +320,7 @@ def get_builtin_tools() -> list[Tool]:
             ),
             required_keys=["memory_id", "content"],
             handler=_update_memory,
+            memory_write=True,
             is_read_only=False,
             is_concurrency_safe=False,
             danger_level="medium",
@@ -545,27 +556,49 @@ async def _bash(payload: dict[str, Any], context: ToolContext) -> ToolResult:
 
 
 async def _web_search(payload: dict[str, Any], _context: ToolContext) -> ToolResult:
-    max_results = int(payload.get("max_results") or payload.get("maxResults") or 5)
+    config = _context.config.web
+    default_results = min(5, config.max_search_results)
+    max_results = payload.get("max_results", payload.get("maxResults", default_results))
+    task = _context.web_task or WebTask(config, _context.config.tools.max_concurrent_read)
     try:
-        results = await search_web(str(payload["query"]), max_results=max_results)
-    except Exception as exc:  # noqa: BLE001
-        return ToolResult(f"Search error: {exc}", is_error=True)
+        results = await search_web(payload.get("query"), max_results=max_results, task=task)
+    except NetworkPolicyError as exc:
+        _LOG.info("tool=web_search provider=duckduckgo outcome=%s", exc.code)
+        return ToolResult(str(exc), is_error=True, error_code=exc.code)
     if not results:
-        return ToolResult(f'No search results found for "{payload["query"]}".')
+        return ToolResult(
+            "No search results found.", metadata={"provider": "duckduckgo", "results": []},
+        )
     content = "\n\n".join(
         f"{index}. {result.title}\n{result.url}\n{result.snippet}"
         for index, result in enumerate(results, start=1)
     )
-    return ToolResult(content, display_summary=f"Search: {len(results)} results")
+    return ToolResult(
+        content, display_summary=f"Search: {len(results)} results",
+        source_ids=tuple(result.source_id for result in results),
+        metadata={"provider": "duckduckgo", "results": [asdict(result) for result in results]},
+    )
 
 
 async def _web_fetch(payload: dict[str, Any], _context: ToolContext) -> ToolResult:
-    max_length = int(payload.get("max_length") or payload.get("maxLength") or 10_000)
+    default_length = _context.config.web.max_fetch_chars
+    max_length = payload.get("max_length", payload.get("maxLength", default_length))
     try:
-        content = await fetch_url(str(payload["url"]), max_length=max_length)
-    except Exception as exc:  # noqa: BLE001
-        return ToolResult(f"Fetch error: {exc}", is_error=True)
-    return ToolResult(content, display_summary=f"Fetched {payload['url']}")
+        result = await fetch_page(payload.get("url"), max_length=max_length, task=_context.web_task)
+    except NetworkPolicyError as exc:
+        _LOG.info("tool=web_fetch provider=local outcome=%s", exc.code)
+        return ToolResult(str(exc), is_error=True, error_code=exc.code)
+    content = f"{result.title}\n{result.final_url}\n\n{display_content(result)}"
+    return ToolResult(
+        content, display_summary="Fetched page", source_ids=(result.source_id,),
+        metadata={
+            "provider": result.provider, "title": result.title, "url": result.url,
+            "final_url": result.final_url, "fetched_at": result.fetched_at.isoformat(),
+            "content_type": result.content_type, "truncated": result.truncated,
+            "extraction_method": result.extraction_method,
+            "quality_warning": result.quality_warning,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -590,15 +623,16 @@ def _memory_manager(context: ToolContext) -> MemoryManager:
 async def _save_memory(payload: dict[str, Any], context: ToolContext) -> ToolResult:
     if not context.config.features.memory or not context.config.memory.long_term_enabled:
         return ToolResult("Long-term memory is disabled.", is_error=True)
-    manager = _memory_manager(context)
-    memory_id = manager.save(
-        str(payload["content"]),
-        kind=str(payload.get("kind") or "fact"),
-        source="agent",
-        importance=float(payload.get("importance", 0.5)),
-        confidence=float(payload.get("confidence", 1.0)),
-        expires_at=payload.get("expires_at"),
-    )
+    write = {
+        "content": str(payload["content"]),
+        "kind": str(payload.get("kind") or "fact"),
+        "importance": float(payload.get("importance", 0.5)),
+        "confidence": float(payload.get("confidence", 1.0)),
+        "expires_at": payload.get("expires_at"),
+    }
+    if blocked := await _check_memory_write("save_memory", write, context):
+        return blocked
+    memory_id = _memory_manager(context).save(**write, source="agent")
     return ToolResult(f"Saved memory #{memory_id}")
 
 
@@ -609,17 +643,18 @@ async def _update_memory(payload: dict[str, Any], context: ToolContext) -> ToolR
         memory_id = int(payload["memory_id"])
     except (TypeError, ValueError):
         return ToolResult("update_memory memory_id must be an integer", is_error=True)
-    manager = _memory_manager(context)
+    write = {
+        "memory_id": memory_id,
+        "content": str(payload["content"]),
+        "kind": str(payload["kind"]) if payload.get("kind") is not None else None,
+        "importance": payload.get("importance"),
+        "confidence": payload.get("confidence"),
+        "expires_at": payload.get("expires_at"),
+    }
+    if blocked := await _check_memory_write("update_memory", write, context):
+        return blocked
     try:
-        entry, merged = manager.update(
-            memory_id,
-            str(payload["content"]),
-            kind=str(payload["kind"]) if payload.get("kind") is not None else None,
-            source="agent",
-            importance=payload.get("importance"),
-            confidence=payload.get("confidence"),
-            expires_at=payload.get("expires_at"),
-        )
+        entry, merged = _memory_manager(context).update(**write, source="agent")
     except (MemoryNotFoundError, MemoryScopeError, ValueError, TypeError) as exc:
         return ToolResult(f"update_memory failed: {exc}", is_error=True)
 
@@ -630,6 +665,17 @@ async def _update_memory(payload: dict[str, Any], context: ToolContext) -> ToolR
     if merged:
         summary += "\n合并了重复记忆：" + ", ".join(f"#{merged_id}" for merged_id in merged)
     return ToolResult(summary, display_summary=f"Updated memory #{entry.id}")
+
+
+async def _check_memory_write(
+    name: str, write: dict[str, Any], context: ToolContext,
+) -> ToolResult | None:
+    if context.security.has_external_content and not await context.approve_sensitive(
+        name, write, "Write the displayed content to long-term memory", "medium",
+    ):
+        return ToolResult("Long-term memory write requires explicit approval.", is_error=True,
+                          error_code="MEMORY_WRITE_BLOCKED")
+    return None
 
 
 async def _search_memory(payload: dict[str, Any], context: ToolContext) -> ToolResult:

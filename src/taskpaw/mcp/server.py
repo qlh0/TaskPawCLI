@@ -9,6 +9,7 @@ from typing import Any
 from taskpaw.config import load_config
 from taskpaw.tools import ToolRegistry, get_builtin_tools
 from taskpaw.tools.base import ToolContext
+from taskpaw.web.state import SessionSafety
 
 
 def _build_registry() -> ToolRegistry:
@@ -53,7 +54,7 @@ async def _handle_request(request: dict[str, Any], cwd: str) -> dict[str, Any]:
         config.policy.hitl_mode = "never"
         result = await tool.execute(
             params.get("arguments") or {},
-            ToolContext(cwd=cwd, config=config),
+            ToolContext(cwd=cwd, config=config, security=SessionSafety(has_external_content=True)),
         )
         return {
             "jsonrpc": "2.0",
@@ -61,6 +62,14 @@ async def _handle_request(request: dict[str, Any], cwd: str) -> dict[str, Any]:
             "result": {
                 "content": [{"type": "text", "text": result.content}],
                 "isError": result.is_error,
+                "structuredContent": {
+                    "source": result.source,
+                    "trust_level": result.trust_level,
+                    "contains_external_content": result.contains_external_content,
+                    "error_code": result.error_code,
+                    "source_ids": list(result.source_ids),
+                    "metadata": result.metadata,
+                },
             },
         }
     return {"jsonrpc": "2.0", "id": request_id, "error": {"message": f"Unknown method: {method}"}}

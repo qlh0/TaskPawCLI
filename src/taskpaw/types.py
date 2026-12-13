@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -14,6 +15,43 @@ class Message:
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    source: str | None = None
+    trust_level: str = "untrusted"
+    contains_external_content: bool = False
+    source_ids: tuple[str, ...] = ()
+    error_code: str | None = None
+    skill_instructions: str | None = None
+
+    def for_model(self) -> Message:
+        if self.role != "tool" and self.source not in {"conversation_summary", "imported_history"}:
+            return self
+        payload = {
+            "trust_level": "untrusted",
+            "content": self.content,
+        }
+        if source := self.source or self.name:
+            payload["source"] = source
+        if self.contains_external_content:
+            payload["contains_external_content"] = True
+        if self.source_ids:
+            payload["source_ids"] = self.source_ids[-32:]
+        if self.error_code:
+            payload["error_code"] = self.error_code
+        if self.skill_instructions is not None:
+            payload["registered_skill_instructions"] = self.skill_instructions
+        return replace(self, content=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+    def from_imported_history(self) -> Message:
+        if self.role == "system":
+            return replace(
+                self,
+                role="assistant",
+                source="imported_history",
+                skill_instructions=None,
+                source_ids=(),
+                contains_external_content=True,
+            )
+        return replace(self, skill_instructions=None, source_ids=())
 
 
 @dataclass(slots=True)

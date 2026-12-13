@@ -396,15 +396,26 @@ ReAct 循环由 `LoopGuard` 守护，避免死循环、空转和静默截断：
 - **并发上限**：`max_parallel_tasks` 控制同时运行的子任务数（默认 4，`0` 表示不限，`1` 表示串行）；
 - **不阻塞等待**：调度器只在任务入场时检查资源，不会让运行中的任务等锁，因此不存在死锁。
 
-## Team 模式：资源串行
+## Team 模式：动态调度
 
-Team 的 planner 同样被要求为每个步骤声明 `resources`，调度器按"资源不重叠才并发"准入：
+Team 在启动 Worker 前校验 Planner 生成的步骤依赖。步骤 ID 必须唯一，依赖必须指向同一计划中存在的步骤，且不能形成环。校验失败时会报告出错的依赖或环路，并结束本次执行。
+
+每个步骤必须提供具体、可验证的 `acceptance_criteria`。Worker 和 Reviewer 收到同一份任务契约。
+Worker 以 JSON 提交状态、摘要、改动文件、测试、已知问题和逐项证据。嵌套 Plan Worker 会在计划完成后，
+根据任务结果和工具输出整理这份交付。步骤只有在无工具 Reviewer 返回合法且明确的批准后才会完成。
+
+默认每步最多执行 Worker 三次，每份有效交付最多审查两次。Reviewer 协议或调用异常只会重试该份审查。
+明确拒绝或无效 Worker 交付可触发 Worker 返工。因依赖未完成而未执行的步骤会在汇总中列出原因。
+Reviewer 根据收到的证据做文本审查，无法独立验证测试结果。
+
+每当一个步骤结束，Team 会立即用空闲 Worker 调度依赖已验收、资源无冲突的就绪步骤。
+步骤在执行、审查和返工期间持续占用 Worker 和声明的 `resources`。
 
 - 两个步骤写同一文件（或目录重叠、或声明 `workspace`）时，后一个等前一个结束再启动；
 - 只读步骤（`ANALYSIS`、`FILE_READ`、`VERIFICATION`、`PLANNING`）未声明资源时不加锁，可以并行；
 - 未声明资源的写步骤（`FILE_WRITE`、`COMMAND`）按 `workspace` 保守处理，会与其它步骤互斥；
 - 使用 `plan` 模式的步骤默认也按 `workspace` 处理（除非显式声明资源），因为它内部的子 DAG 可能写任意文件；
-- 并发上限取 worker 数量与 `max_parallel_tasks` 的较小值。
+- 并发上限取 Worker 数量与 `max_parallel_tasks` 的较小值，`0` 表示仅由 Worker 数量限制。
 
 ## Plan 历史：list / show / events
 
@@ -425,11 +436,37 @@ taskpaw plan events <plan_id> --task task_2   # 事件时间线
 
 ## 联网工具
 
-`web_search` 使用 DuckDuckGo HTML 搜索，返回标题、URL 和摘要。
+`web_search` 使用 DuckDuckGo HTML，按原排序返回去重后的标题、URL 和摘要。`web_fetch` 读取当前用户明确提供或本次搜索实际返回的公开 URL，提取 Markdown 正文或返回普通文本。每个工具结果都附带程序生成的来源信息，引用时请使用实际标题和 URL。新的顶层请求重新建立 URL 授权。网页里的链接可以通过搜索重新发现，也可以由用户在新的请求中明确提供。
 
-`web_fetch` 可以抓取公开 HTTP/HTTPS 页面，并做基础正文提取。它会拒绝 `file://`、loopback、私有网络和内网地址，降低 SSRF 风险。
+原生联网使用 HTTP 80 或 HTTPS 443。每跳连接前都会检查 DNS 返回的全部地址，连接绑定到已验证的 IP，HTTPS 保留证书和主机名校验。仅接受 HTML、XHTML、纯文本和 Markdown，拒绝压缩响应和附件。临时连接故障、429 和部分 5xx 最多重试一次，重试与跳转共用请求预算。跨源跳转要求目标 URL 已获任务授权。
 
-如果需要登录态、浏览器状态或 JS 渲染页面，建议使用 Chrome DevTools MCP。
+在 `~/.taskpaw/config.json` 或项目 `.taskpaw/config.json` 中加入 `web` 段可覆盖下列默认值。时间单位为秒，字节上限为二进制字节数。任务的联网并发还受 `tools.max_concurrent_read` 限制。
+
+```json
+{
+  "web": {
+    "connect_timeout": 5,
+    "read_timeout": 10,
+    "request_deadline": 15,
+    "max_response_bytes": 2097152,
+    "max_decoded_bytes": 4194304,
+    "max_redirects": 3,
+    "max_fetch_chars": 10000,
+    "max_search_results": 10,
+    "max_concurrent_web": 4,
+    "max_search_calls": 5,
+    "max_fetch_calls": 10,
+    "max_http_attempts": 30,
+    "max_task_response_bytes": 20971520
+  }
+}
+```
+
+省略 `web` 段即可使用默认值。`web_search` 默认请求 5 条结果。会话接触外部工具内容后，命令、文件修改、持久化 Skill、长期记忆写入和具有未知副作用的 MCP 操作须单次确认。`never` 模式或无可信交互时拒绝这些操作。CLI `/save` 保留手动写入。TaskPaw MCP 服务缺少可信任务授权，因此会拒绝直接 `web_fetch` 和敏感操作。
+
+这套策略保护原生联网工具及 Agent 的敏感操作入口。Shell 和第三方 MCP 的实际网络出口由部署环境控制。Agent 不得用这些通道规避原生联网拒绝。
+
+Runtime 队列任务在租约失效后重新执行时，先前的联网消耗无法确认，因此重新执行会拒绝原生联网，并按已接触外部内容处理敏感操作。可以提交新的任务取得新预算。
 
 ## MCP
 
@@ -470,6 +507,37 @@ uv run taskpaw mcp init-chrome \
   --scope project \
   --browser-url http://127.0.0.1:9222
 ```
+
+首次使用时，在交互式 REPL 启动 TaskPaw，核对并确认服务。TaskPaw 把批准后的配置指纹保存到用户目录 `~/.taskpaw/mcp-trust.json`。连接地址、命令、参数、工作目录、显式环境变量或请求头发生变化时，需要重新确认。单次 CLI 和 Runtime API 使用已有信任记录，跳过未信任服务。
+
+配置从 `~/.taskpaw/mcp.json` 和项目 `.taskpaw/mcp.json` 加载，同名服务由项目配置覆盖。STDIO 使用 `command`、`args`、可选 `cwd` 和 `env`。Streamable HTTP 使用 `url` 和可选 `headers`。STDIO 子进程继承 SDK 的平台启动环境、少量系统和区域设置变量，以及该服务显式配置的 `env`。
+
+每个服务可设置以下选项：
+
+| 配置项 | 默认值 | 作用 |
+|---|---:|---|
+| `startup_timeout` | 30 秒 | 单次启动的连接、握手和首次工具发现 |
+| `request_timeout` | 30 秒 | 单次 MCP 请求 |
+| `tool_timeout` | 60 秒 | TaskPaw 工具执行的外层时限 |
+| `reconnect_attempts` | 3 | 每次恢复最多尝试次数，依次等待 1、2、4 秒 |
+
+旧 `timeout` 仍可用，新字段优先。主配置的 `mcp.max_concurrent_startups` 默认是 4，可设为 1 到 32。每个服务在对应 REPL、单次 CLI、Runtime turn 或后台任务内复用一个会话。断线后由后续请求触发恢复，结果不明的调用不会被自动重发。重连后若工具目录变化，请重启 TaskPaw 以刷新工具。
+
+用户级 `~/.taskpaw/mcp-permissions.json` 可设置长期工具权限：
+
+```json
+{
+  "version": 1,
+  "servers": {
+    "example": {
+      "default": "ask",
+      "tools": {"list_items": "allow", "update_item": "ask", "delete_item": "deny"}
+    }
+  }
+}
+```
+
+工具规则优先于服务默认规则，缺少规则时默认为 `ask`。`deny` 直接拒绝，`ask` 逐次确认，Auto 模式也需要确认。`allow` 仍受当前任务策略与现有敏感操作检查约束。超出任务范围时，批准只在本任务内对本次工具及参数生效。启用审计时，只读和写入 MCP 调用均写入脱敏审计事件。
 
 查看已配置的 MCP server：
 

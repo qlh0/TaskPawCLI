@@ -5,6 +5,7 @@ import os
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -37,10 +38,55 @@ class ToolsConfig:
     max_concurrent_read: int = 4
 
 
+@dataclass(frozen=True, slots=True)
+class WebConfig:
+    connect_timeout: float = 5
+    read_timeout: float = 10
+    request_deadline: float = 15
+    max_response_bytes: int = 2 * 1024**2
+    max_decoded_bytes: int = 4 * 1024**2
+    max_redirects: int = 3
+    max_fetch_chars: int = 10_000
+    max_search_results: int = 10
+    max_concurrent_web: int = 4
+    max_search_calls: int = 5
+    max_fetch_calls: int = 10
+    max_http_attempts: int = 30
+    max_task_response_bytes: int = 20 * 1024**2
+
+    def __post_init__(self) -> None:
+        for name in ("connect_timeout", "read_timeout", "request_deadline"):
+            value = getattr(self, name)
+            if type(value) not in {int, float} or not 0 < value <= 30 or not isfinite(value):
+                raise ValueError(f"web.{name} must be a number greater than 0 and at most 30")
+        ranges = {
+            "max_response_bytes": (1, 2 * 1024**2),
+            "max_decoded_bytes": (1, 4 * 1024**2),
+            "max_redirects": (0, 5),
+            "max_fetch_chars": (1, 10_000),
+            "max_search_results": (1, 10),
+            "max_concurrent_web": (1, 4),
+            "max_search_calls": (1, 20),
+            "max_fetch_calls": (1, 30),
+            "max_http_attempts": (1, 60),
+            "max_task_response_bytes": (1, 40 * 1024**2),
+        }
+        for name, (minimum, maximum) in ranges.items():
+            value = getattr(self, name)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"web.{name} must be an integer from {minimum} to {maximum}")
+
+
 @dataclass(slots=True)
 class McpConfig:
     servers: list[dict[str, Any]] = field(default_factory=list)
     auto_start: bool = True
+    max_concurrent_startups: int = 4
+
+    def __post_init__(self) -> None:
+        value = self.max_concurrent_startups
+        if type(value) is not int or not 1 <= value <= 32:
+            raise ValueError("mcp.max_concurrent_startups must be an integer from 1 to 32")
 
 
 @dataclass(slots=True)
@@ -186,6 +232,7 @@ class TaskPawConfig:
     loop: LoopConfig = field(default_factory=LoopConfig)
     plan: PlanConfig = field(default_factory=PlanConfig)
     embeddings: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    web: WebConfig = field(default_factory=WebConfig)
 
 
 def load_config(
@@ -355,6 +402,9 @@ def _config_to_dict(config: TaskPawConfig) -> dict[str, Any]:
 
 
 def _dict_to_config(data: dict[str, Any]) -> TaskPawConfig:
+    web = data.get("web", {})
+    if not isinstance(web, dict):
+        raise ValueError("web configuration must be an object")
     return TaskPawConfig(
         llm=LlmConfig(**data.get("llm", {})),
         render_mode=data.get("render_mode", "inline"),
@@ -367,6 +417,7 @@ def _dict_to_config(data: dict[str, Any]) -> TaskPawConfig:
         loop=LoopConfig(**data.get("loop", {})),
         plan=PlanConfig(**data.get("plan", {})),
         embeddings=EmbeddingConfig(**data.get("embeddings", {})),
+        web=WebConfig(**web),
     )
 
 

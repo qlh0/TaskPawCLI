@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 
 import httpx
 import pytest
@@ -11,6 +12,13 @@ from taskpaw.entrypoints.repl import _count_mcp_servers
 from taskpaw.mcp import McpClientManager
 from taskpaw.mcp.server import _handle_request
 from taskpaw.tools.base import ToolContext
+
+
+@pytest.fixture(autouse=True)
+def isolated_mcp_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
 
 def test_mcp_tools_list(tmp_path, monkeypatch):
@@ -31,10 +39,28 @@ def test_mcp_tools_list(tmp_path, monkeypatch):
 def test_mcp_client_registers_and_calls_stdio_tool(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     server = tmp_path / "fake_mcp_server.py"
+    lifecycle = tmp_path / "lifecycle.txt"
+    monkeypatch.setenv("MODEL_API_SECRET", "parent-only")
+    monkeypatch.setenv("MOCK_MCP_TOKEN", "explicit-only")
     server.write_text(
         """
+import atexit
+import os
+import sys
+from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
+lifecycle = Path(sys.argv[1])
+
+def mark(event):
+    with lifecycle.open("a", encoding="utf-8") as file:
+        print(event, file=file)
+
+mark("start")
+atexit.register(mark, "stop")
+assert "MODEL_API_SECRET" not in os.environ
+assert os.environ["SERVER_TOKEN"] == "explicit-only"
+assert os.environ["PATH"]
 mcp = FastMCP("fake")
 
 @mcp.tool()
@@ -53,8 +79,9 @@ if __name__ == "__main__":
                 "mcpServers": {
                     "fake": {
                         "type": "stdio",
-                        "command": "python",
-                        "args": [str(server)],
+                        "command": sys.executable,
+                        "args": [str(server), str(lifecycle)],
+                        "env": {"SERVER_TOKEN": "${MOCK_MCP_TOKEN}"},
                     }
                 }
             }
@@ -63,18 +90,26 @@ if __name__ == "__main__":
     )
 
     async def run():
-        manager = McpClientManager(tmp_path)
-        tools = await manager.load_tools()
-        names = [tool.name for tool in tools]
-        tool = next(item for item in tools if item.name == "mcp__fake__echo")
-        config = load_config(project_root=tmp_path)
-        config.policy.hitl_mode = "never"
-        result = await tool.execute({"text": "ok"}, ToolContext(cwd=str(tmp_path), config=config))
+        async with McpClientManager(tmp_path, trust_callback=lambda _: True) as manager:
+            tools = await manager.load_tools()
+            names = [tool.name for tool in tools]
+            tool = next(item for item in tools if item.name == "mcp__fake__echo")
+            config = load_config(project_root=tmp_path)
+            config.policy.hitl_mode = "never"
+            context = ToolContext(cwd=str(tmp_path), config=config)
+            await tool.execute({"text": "first"}, context)
+            # This direct transport test resets taint before the second direct tool invocation.
+            context.security = type(context.security)()
+            result = await tool.execute({"text": "ok"}, context)
+            assert lifecycle.read_text(encoding="utf8").splitlines() == ["start"]
+        await manager.close()
+        assert manager.status_summary() == {"fake": "CLOSED"}
         return names, result
 
     names, result = asyncio.run(run())
     assert "mcp__fake__echo" in names
     assert result.content == "echo:ok"
+    assert lifecycle.read_text(encoding="utf8").splitlines() == ["start", "stop"]
 
 
 def test_mcp_client_suppresses_stdio_server_stderr(tmp_path, monkeypatch, capsys):
@@ -106,7 +141,7 @@ if __name__ == "__main__":
                 "mcpServers": {
                     "noisy": {
                         "type": "stdio",
-                        "command": "python",
+                        "command": sys.executable,
                         "args": [str(server)],
                     }
                 }
@@ -116,8 +151,8 @@ if __name__ == "__main__":
     )
 
     async def run():
-        manager = McpClientManager(tmp_path)
-        return await manager.load_tools()
+        async with McpClientManager(tmp_path, trust_callback=lambda _: True) as manager:
+            return await manager.load_tools()
 
     tools = asyncio.run(run())
 
@@ -153,6 +188,9 @@ def test_http_error_is_concise_and_other_servers_still_load(
         )
     )
 
+    calls = []
+    clients = []
+
     def respond(request):
         if request.url.path == "/bad":
             if isinstance(bad_response, str):
@@ -167,28 +205,37 @@ def test_http_error_is_concise_and_other_servers_still_load(
         message = json.loads(request.content)
         if "id" not in message:
             return httpx.Response(202, headers={"content-type": "application/json"})
+        calls.append(message["method"])
         if message["method"] == "initialize":
             result = {
                 "protocolVersion": message["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "good", "version": "1"},
             }
-        else:
-            assert message["method"] == "tools/list"
+        elif message["method"] == "tools/list":
             result = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+        else:
+            assert message["method"] == "tools/call"
+            result = {"content": [{"type": "text", "text": "echo"}]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
 
     original_client = httpx.AsyncClient
 
     def mock_client(**kwargs):
-        return original_client(**kwargs, transport=httpx.MockTransport(respond))
+        client = original_client(**kwargs, transport=httpx.MockTransport(respond))
+        clients.append(client)
+        return client
 
-    monkeypatch.setattr("taskpaw.mcp.client.httpx.AsyncClient", mock_client)
+    monkeypatch.setattr("taskpaw.mcp.connection.httpx.AsyncClient", mock_client)
 
     async def run():
-        manager = McpClientManager(tmp_path)
-        tools = await manager.load_tools()
-        return manager, tools
+        async with McpClientManager(tmp_path, trust_callback=lambda _: True) as manager:
+            tools = await manager.load_tools()
+            for _ in range(2):
+                assert (
+                    await manager.call_server_tool(manager.specs["good"], "echo", {})
+                ).content == "echo"
+            return manager, tools
 
     manager, tools = asyncio.run(run())
     assert any(tool.name == "mcp__good__echo" for tool in tools)
@@ -202,3 +249,5 @@ def test_http_error_is_concise_and_other_servers_still_load(
     assert "PRIVATE" not in caplog.text
     assert "Error parsing JSON response" not in caplog.text
     assert _count_mcp_servers(manager) == 1
+    assert calls == ["initialize", "tools/list", "tools/call", "tools/call"]
+    assert len(clients) == 2 and all(client.is_closed for client in clients)

@@ -3,11 +3,62 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from taskpaw.agent import QueryEngine
+from taskpaw.agent import Agent, QueryEngine
 from taskpaw.config import load_config
+from taskpaw.memory import MemoryManager
 from taskpaw.skill import SkillRegistry
 from taskpaw.tools import ToolRegistry, get_builtin_tools
 from taskpaw.types import Message
+from taskpaw.web.transport import WebResponse
+
+
+def test_agent_web_authority_is_turn_local_but_memory_taint_is_session_local(tmp_path, monkeypatch):
+    monkeypatch.setattr("taskpaw.agent.agent.SnapshotService.create", lambda *_: None)
+
+    async def page(url, **kwargs):
+        return WebResponse(url, "text/plain", "external body")
+
+    monkeypatch.setattr("taskpaw.web.fetch.request_web", page)
+
+    class WebClient:
+        model_name = "fake"
+        provider_name = "fake"
+        max_context_window = 32_000
+
+        async def chat(self, messages, tools, *, system_prompt):
+            if messages[-1].role == "user":
+                writing = "store" in str(messages[-1].content)
+                yield {"type": "tool_call_delta", "tool_call": {
+                    "id": "action", "function": {
+                        "name": "save_memory" if writing else "web_fetch",
+                        "arguments": '{"content":"fact"}' if writing else '{"url":"https://example.com"}',
+                    },
+                }}
+                yield {"type": "message_end", "stop_reason": "tool_use"}
+            else:
+                yield {"type": "text_delta", "text": "done"}
+                yield {"type": "message_end", "stop_reason": "end_turn"}
+
+    config = load_config(project_root=tmp_path, env={}, overrides={
+        "llm": {"api_key": "unit-test"}, "policy": {"hitl_mode": "never"},
+        "memory": {"long_term_db_path": str(tmp_path / "memory.db")},
+    })
+    registry = ToolRegistry()
+    registry.register_all(get_builtin_tools())
+    agent = Agent(llm_client=WebClient(), tool_registry=registry, config=config, cwd=str(tmp_path))
+
+    async def tool_result(prompt):
+        return [event async for event in agent.run(prompt) if event["type"] == "tool_result"][0]
+
+    async def run():
+        assert not (await tool_result("open https://example.com"))["is_error"]
+        assert (await tool_result("open it again"))["error_code"] == "URL_NOT_AUTHORIZED"
+        assert (await tool_result("store this"))["error_code"] == "MEMORY_WRITE_BLOCKED"
+        assert MemoryManager(tmp_path / "memory.db", scope=tmp_path).list() == []
+        agent.clear_history()
+        assert not (await tool_result("store this"))["is_error"]
+
+    asyncio.run(run())
 
 
 class FakeClient:
@@ -21,6 +72,7 @@ class FakeClient:
     async def chat(self, messages, tools, *, system_prompt):  # noqa: ARG002
         self.calls += 1
         if self.calls == 1:
+            yield {"type": "text_delta", "text": "checking the note\n"}
             yield {
                 "type": "tool_call_delta",
                 "tool_call": {
@@ -102,6 +154,7 @@ def test_query_engine_executes_tool_and_replays_result(tmp_path, monkeypatch):
     (tmp_path / "note.txt").write_text("hello\n", encoding="utf-8")
     config = load_config(project_root=tmp_path)
     config.llm.api_key = "test-key"
+    config.features.context_compression = False
     registry = ToolRegistry()
     registry.register_all(get_builtin_tools())
     engine = QueryEngine(
@@ -115,8 +168,19 @@ def test_query_engine_executes_tool_and_replays_result(tmp_path, monkeypatch):
         return await engine.ask_complete_async("read note")
 
     result = asyncio.run(run())
-    assert result.text == "done"
+    assert result.text == "checking the note\ndone"
     assert result.turns == 2
+
+    async def run_events():
+        engine.llm_client = FakeClient()
+        return [event async for event in engine.ask("read note")]
+
+    done = asyncio.run(run_events())[-1]
+    assert done["final_assistant_content"] == "done"
+    assert done["final_assistant_has_tool_calls"] is False
+    assert done["final_response_complete"] is True
+    assert done["final_model_stop_reason"] == "end_turn"
+    assert [msg.role for msg in done["messages"]] == ["user", "assistant", "tool", "assistant"]
 
 
 def test_load_skill_is_injected_in_the_same_query_next_model_turn(tmp_path, monkeypatch):

@@ -1,47 +1,183 @@
 from __future__ import annotations
 
+import asyncio
 import json
-import os
-from contextlib import asynccontextmanager
-from datetime import timedelta
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any
 
-import httpx
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import JSONRPCMessage
-from pydantic import AnyUrl, ValidationError
+from pydantic import AnyUrl
 
 from taskpaw.mcp.config import McpServerSpec, load_mcp_server_specs
+from taskpaw.mcp.connection import ConnectionState, McpConnectionError, McpServerConnection
+from taskpaw.mcp.permissions import McpPermissionStore
+from taskpaw.mcp.trust import McpTrustStore, TrustCallback, fingerprint, trust_prompt
 from taskpaw.tools.base import Tool, ToolContext, ToolResult, object_schema
 
 
 class McpClientManager:
-    def __init__(self, project_root: str | Path):
+    def __init__(
+        self,
+        project_root: str | Path,
+        *,
+        max_concurrent_startups: int = 4,
+        trust_callback: TrustCallback | None = None,
+    ):
         self.project_root = str(Path(project_root).resolve())
-        self.specs = load_mcp_server_specs(self.project_root)
-        self.last_errors: dict[str, str] = {}
+        self._config_errors: dict[str, str] = {}
+        self.specs = load_mcp_server_specs(self.project_root, errors=self._config_errors)
+        self.last_errors = dict(self._config_errors)
+        if type(max_concurrent_startups) is not int or not 1 <= max_concurrent_startups <= 32:
+            raise ValueError("MCP startup concurrency must be an integer from 1 to 32.")
+        self._startup_limit = asyncio.Semaphore(max_concurrent_startups)
+        self._trust_callback = trust_callback
+        self._trust = McpTrustStore()
+        self._permissions = McpPermissionStore()
+        self._approval_lock = asyncio.Lock()
+        self._skipped: set[str] = set()
+        self._load_lock = asyncio.Lock()
+        self.connections: dict[str, McpServerConnection] = {}
+        self._closed = False
+        self._close_task: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _check_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        elif self._loop is not loop:
+            raise RuntimeError("MCP manager belongs to a different event loop.")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        await self.close()
+
+    async def close(self) -> None:
+        self._check_loop()
+        self._closed = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_connections())
+        try:
+            await asyncio.shield(self._close_task)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._close_task)
+            raise
+
+    async def _close_connections(self) -> None:
+        results = await asyncio.gather(
+            *(connection.close() for connection in self.connections.values()),
+            return_exceptions=True,
+        )
+        for name, result in zip(self.connections, results, strict=True):
+            if isinstance(result, Exception):
+                self.last_errors[name] = "MCP connection cleanup failed."
+
+    def status_summary(self) -> dict[str, str]:
+        states = dict.fromkeys(self._config_errors, ConnectionState.FAILED.value)
+        states.update(
+            (name, connection.state.value) for name, connection in self.connections.items()
+        )
+        states.update(dict.fromkeys(self._skipped, ConnectionState.SKIPPED.value))
+        return states
+
+    async def _request(self, spec: McpServerSpec, operation, *, tool_call: bool = False):
+        self._check_loop()
+        if self._closed:
+            raise McpConnectionError("MCP_CLOSED", "MCP manager is closed.")
+        try:
+            result = await self._connection(spec).request(operation, tool_call=tool_call)
+        except McpConnectionError as exc:
+            self.last_errors[spec.name] = f"{exc.code}: {exc}"
+            raise
+        self.last_errors.pop(spec.name, None)
+        return result
+
+    def _connection(self, spec: McpServerSpec) -> McpServerConnection:
+        connection = self.connections.get(spec.name)
+        if connection is None or spec is not connection.spec:
+            raise McpConnectionError(
+                "MCP_UNTRUSTED", "MCP server is not authorized for this manager."
+            )
+        return connection
+
+    async def _trusted(self, spec: McpServerSpec) -> bool:
+        try:
+            digest = fingerprint(spec, self.project_root)
+            if self._trust.trusts(spec.name, digest):
+                return True
+            if self._trust_callback is not None:
+                decision = self._trust_callback(trust_prompt(spec, self.project_root))
+                if isawaitable(decision):
+                    decision = await decision
+                if decision is True:
+                    self._trust.save(spec.name, digest)
+                    return True
+        except Exception:
+            self.last_errors[spec.name] = (
+                "MCP_UNTRUSTED: Server trust could not be confirmed or saved."
+            )
+        return False
 
     async def load_tools(self) -> list[Tool]:
-        tools: list[Tool] = []
-        self.last_errors.clear()
-        for spec in self.specs.values():
-            if not spec.enabled:
-                continue
-            try:
-                tools.extend(await self._tools_for_server(spec))
-                tools.extend(self._virtual_resource_tools(spec))
-                tools.extend(self._virtual_prompt_tools(spec))
-            except Exception as exc:  # noqa: BLE001 - keep broken MCP servers isolated
-                self.last_errors[spec.name] = _error_summary(exc)
-        return tools
+        self._check_loop()
+        async with self._load_lock:
+            return await self._load_tools()
+
+    async def _load_tools(self) -> list[Tool]:
+        self._check_loop()
+        if self._closed:
+            raise RuntimeError("MCP manager is closed.")
+
+        async def load_server(spec: McpServerSpec) -> list[Tool]:
+            async with self._startup_limit:
+                try:
+                    remote = await self._tools_for_server(spec)
+                    registered = {tool.name for tool in remote}
+                    virtual = self._virtual_resource_tools(spec) + self._virtual_prompt_tools(spec)
+                    return remote + [tool for tool in virtual if tool.name not in registered]
+                except McpConnectionError as exc:
+                    self.last_errors[spec.name] = f"{exc.code}: {exc}"
+                    return []
+                except Exception:
+                    self.last_errors[spec.name] = (
+                        "MCP_STARTUP_FAILED: MCP tool registration failed."
+                    )
+                    await self.connections[spec.name].close()
+                    return []
+
+        try:
+            approved = []
+            for spec in self.specs.values():
+                if not spec.enabled:
+                    continue
+                if spec.name not in self.connections:
+                    if not await self._trusted(spec):
+                        self._skipped.add(spec.name)
+                        self.last_errors.setdefault(
+                            spec.name,
+                            "MCP_UNTRUSTED: Open interactive TaskPaw to review this server.",
+                        )
+                        continue
+                    if self._closed:
+                        raise McpConnectionError("MCP_CLOSED", "MCP manager is closed.")
+                    self._skipped.discard(spec.name)
+                    self.last_errors.pop(spec.name, None)
+                    self.connections[spec.name] = McpServerConnection(spec, self.project_root)
+                approved.append(spec)
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(load_server(spec)) for spec in approved]
+        except BaseException:
+            await self.close()
+            raise
+        return [tool for task in tasks for tool in task.result()]
 
     async def list_server_tools(self, spec: McpServerSpec) -> list[Any]:
-        async with self._session(spec) as session:
-            result = await session.list_tools()
-            return list(result.tools)
+        self._check_loop()
+        if self._closed:
+            raise McpConnectionError("MCP_CLOSED", "MCP manager is closed.")
+        return await self._connection(spec).catalog()
 
     async def call_server_tool(
         self,
@@ -49,17 +185,18 @@ class McpClientManager:
         tool_name: str,
         arguments: dict[str, Any],
     ) -> ToolResult:
-        async with self._session(spec) as session:
-            result = await session.call_tool(
+        result = await self._request(
+            spec,
+            lambda session: session.call_tool(
                 tool_name,
                 arguments,
-                read_timeout_seconds=timedelta(seconds=spec.timeout),
-            )
+            ),
+            tool_call=True,
+        )
         return ToolResult(content=_content_to_text(result.content), is_error=bool(result.isError))
 
     async def list_resources(self, spec: McpServerSpec) -> ToolResult:
-        async with self._session(spec) as session:
-            result = await session.list_resources()
+        result = await self._request(spec, lambda session: session.list_resources())
         lines = [
             f"{resource.uri} {resource.name or ''} {resource.description or ''}".strip()
             for resource in result.resources
@@ -67,13 +204,11 @@ class McpClientManager:
         return ToolResult("\n".join(lines) or "(no resources)")
 
     async def read_resource(self, spec: McpServerSpec, uri: str) -> ToolResult:
-        async with self._session(spec) as session:
-            result = await session.read_resource(AnyUrl(uri))
+        result = await self._request(spec, lambda session: session.read_resource(AnyUrl(uri)))
         return ToolResult(_content_to_text(result.contents))
 
     async def list_prompts(self, spec: McpServerSpec) -> ToolResult:
-        async with self._session(spec) as session:
-            result = await session.list_prompts()
+        result = await self._request(spec, lambda session: session.list_prompts())
         lines = [f"{prompt.name} {prompt.description or ''}".strip() for prompt in result.prompts]
         return ToolResult("\n".join(lines) or "(no prompts)")
 
@@ -83,8 +218,9 @@ class McpClientManager:
         name: str,
         arguments: dict[str, str] | None = None,
     ) -> ToolResult:
-        async with self._session(spec) as session:
-            result = await session.get_prompt(name, arguments or {})
+        result = await self._request(
+            spec, lambda session: session.get_prompt(name, arguments or {})
+        )
         return ToolResult(_content_to_text(result.messages))
 
     async def _tools_for_server(self, spec: McpServerSpec) -> list[Tool]:
@@ -113,10 +249,15 @@ class McpClientManager:
                     description=remote_tool.description or f"MCP tool {tool_name}",
                     parameters=schema,
                     handler=handler,
+                    **self._tool_metadata(spec, tool_name),
+                    required_keys=[
+                        key for key in schema.get("required") or [] if isinstance(key, str)
+                    ],
                     is_read_only=read_only,
                     is_concurrency_safe=False,
                     danger_level="safe" if read_only else "medium",
-                    requires_approval=not read_only,
+                    external_source=local_name,
+                    unknown_side_effects=True,
                 )
             )
         return wrapped
@@ -136,7 +277,10 @@ class McpClientManager:
                 description=f"List MCP resources from {spec.name}.",
                 parameters=object_schema({}),
                 handler=list_handler,
+                **self._tool_metadata(spec, "list_resources"),
+                is_concurrency_safe=False,
                 is_read_only=True,
+                external_source=f"mcp__{spec.name}",
             ),
             Tool(
                 name=f"mcp__{spec.name}__read_resource",
@@ -147,7 +291,10 @@ class McpClientManager:
                 ),
                 required_keys=["uri"],
                 handler=read_handler,
+                **self._tool_metadata(spec, "read_resource"),
+                is_concurrency_safe=False,
                 is_read_only=True,
+                external_source=f"mcp__{spec.name}",
             ),
         ]
 
@@ -173,7 +320,10 @@ class McpClientManager:
                 description=f"List MCP prompts from {spec.name}.",
                 parameters=object_schema({}),
                 handler=list_handler,
+                **self._tool_metadata(spec, "list_prompts"),
+                is_concurrency_safe=False,
                 is_read_only=True,
+                external_source=f"mcp__{spec.name}",
             ),
             Tool(
                 name=f"mcp__{spec.name}__get_prompt",
@@ -187,84 +337,23 @@ class McpClientManager:
                 ),
                 required_keys=["name"],
                 handler=get_handler,
+                **self._tool_metadata(spec, "get_prompt"),
+                is_concurrency_safe=False,
                 is_read_only=True,
+                external_source=f"mcp__{spec.name}",
             ),
         ]
 
-    @asynccontextmanager
-    async def _session(self, spec: McpServerSpec):
-        if spec.type in {"stdio", "local"}:
-            if not spec.command:
-                raise ValueError(f"MCP server {spec.name} is missing command")
-            params = StdioServerParameters(
-                command=spec.command,
-                args=spec.args,
-                env={**os.environ, **spec.env},
-                cwd=spec.cwd or self.project_root,
-            )
-            with open(os.devnull, "w", encoding="utf-8") as errlog:
-                async with (
-                    stdio_client(params, errlog=errlog) as (read, write),
-                    ClientSession(read, write) as session,
-                ):
-                    await session.initialize()
-                    yield session
-            return
-        if spec.type in {"http", "streamable_http", "streamable-http"}:
-            if not spec.url:
-                raise ValueError(f"MCP server {spec.name} is missing url")
-            async with (
-                httpx.AsyncClient(
-                    headers=spec.headers or None,
-                    timeout=httpx.Timeout(spec.timeout, read=spec.timeout),
-                    follow_redirects=True,
-                    event_hooks={"response": [_validate_http_response]},
-                ) as http_client,
-                streamable_http_client(
-                    spec.url,
-                    http_client=http_client,
-                ) as (read, write, _session_id),
-                ClientSession(
-                    read,
-                    write,
-                    read_timeout_seconds=timedelta(seconds=spec.timeout),
-                ) as session,
-            ):
-                await session.initialize()
-                yield session
-            return
-        raise ValueError(f"Unsupported MCP transport: {spec.type}")
-
-
-async def _validate_http_response(response: httpx.Response) -> None:
-    """Reject non-MCP JSON before the SDK logs a traceback with the raw payload."""
-    if response.request.method != "POST" or not response.is_success:
-        return
-    if not response.headers.get("content-type", "").lower().startswith("application/json"):
-        return
-    content = await response.aread()
-    # Notifications commonly return an empty 202 response.
-    if not content and response.status_code in {202, 204}:
-        return
-    try:
-        JSONRPCMessage.model_validate_json(content)
-    except ValidationError:
-        detail = ""
-        try:
-            payload = json.loads(content)
-        except ValueError:
-            payload = None
-        if isinstance(payload, dict) and isinstance(payload.get("code"), int):
-            detail = f" (service code {payload['code']})"
-        raise ValueError(
-            f"Server returned invalid MCP JSON-RPC{detail}; check the MCP URL and credentials."
-        ) from None
-
-
-def _error_summary(exc: BaseException) -> str:
-    if isinstance(exc, BaseExceptionGroup):
-        return "; ".join(dict.fromkeys(_error_summary(child) for child in exc.exceptions))
-    return str(exc) or type(exc).__name__
+    def _tool_metadata(self, spec: McpServerSpec, name: str) -> dict:
+        rule, source = self._permissions.rule(spec.name, name)
+        return {
+            "timeout": spec.tool_timeout,
+            "mcp_server_name": spec.name,
+            "mcp_remote_tool_name": name,
+            "mcp_permission": rule,
+            "mcp_permission_source": source,
+            "mcp_approval_lock": self._approval_lock,
+        }
 
 
 def _content_to_text(content: Any) -> str:

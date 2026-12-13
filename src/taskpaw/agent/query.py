@@ -10,12 +10,14 @@ from taskpaw.config import TaskPawConfig
 from taskpaw.context import ContextBudget, ContextWindowManager, estimate_text_tokens
 from taskpaw.image import parse_image_references
 from taskpaw.llm.base import LlmClient
+from taskpaw.policy.task_policy import TaskPolicy
 from taskpaw.prompt import PromptAssembler
 from taskpaw.skill import SkillRegistry
 from taskpaw.tools.base import ToolContext
 from taskpaw.tools.executor import ToolExecutor
 from taskpaw.tools.registry import ToolRegistry
 from taskpaw.types import Message, Usage
+from taskpaw.web.state import SessionSafety, WebTask
 
 
 async def query(
@@ -30,7 +32,20 @@ async def query(
     approval_callback=None,
     skill_context_buffer=None,
     max_turns: int | None = None,
+    report_turn_start: bool = False,
+    security: SessionSafety | None = None,
+    web_task: WebTask | None = None,
+    task_policy: TaskPolicy | None = None,
+    synthetic_input: bool = False,
+    user_image_input: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
+    if security is None:
+        security = SessionSafety(has_external_content=bool(history))
+        history = [item.from_imported_history() for item in history or ()]
+    elif any(message.contains_external_content for message in history or ()):
+        security.mark_external()
+    if web_task is None:
+        web_task = security.start_web_task("" if synthetic_input else user_message, config)
     if max_turns is not None:
         # An explicit turn budget (sub-agents, plan steps) is a hard contract:
         # do not let it grow.
@@ -40,9 +55,17 @@ async def query(
     original_user_message = user_message
     user_message = _prepend_skill_candidates(user_message, cwd, config)
     user_message = _prepend_skill_context(user_message, skill_context_buffer)
+    user_content = user_message if synthetic_input else parse_image_references(user_message, cwd)
+    if synthetic_input and user_image_input:
+        original_parts = parse_image_references(user_image_input, cwd)
+        if isinstance(original_parts, list):
+            user_content = [
+                {"type": "text", "text": user_message},
+                *(part for part in original_parts if part["type"] == "image_url"),
+            ]
     messages = [
         *(history or []),
-        Message(role="user", content=parse_image_references(user_message, cwd)),
+        Message(role="user", content=user_content),
     ]
     tool_definitions = tool_registry.definitions()
     executor = ToolExecutor(tool_registry)
@@ -51,6 +74,9 @@ async def query(
         config=config,
         approval_callback=approval_callback,
         skill_context_buffer=skill_context_buffer,
+        security=security,
+        web_task=web_task,
+        task_policy=task_policy,
     )
     dynamic_prompt = PromptAssembler(
         config=config,
@@ -80,6 +106,9 @@ async def query(
     turn = 0
     guard = LoopGuard(loop_config, context_window=llm_client.max_context_window)
     wrapup_attempts = 0
+    final_content = ""
+    final_has_tool_calls = False
+    final_model_stop: str | None = None
 
     while True:
         turn += 1
@@ -92,6 +121,7 @@ async def query(
         text = ""
         thinking = ""
         stop_reason = "end_turn"
+        model_stop: str | None = None
         turn_usage = Usage()
         tool_states: dict[int, dict[str, Any]] = {}
 
@@ -112,8 +142,10 @@ async def query(
                     "cleared_tool_results": compression.cleared_tool_results,
                 }
 
+        if report_turn_start:
+            yield {"type": "turn_start", "turn": turn, "messages": list(messages)}
         async for event in llm_client.chat(
-            messages,
+            [message.for_model() for message in messages],
             active_tools,
             system_prompt=effective_system_prompt,
         ):
@@ -129,7 +161,8 @@ async def query(
             elif event_type == "tool_call_delta":
                 _merge_tool_delta(tool_states, event["tool_call"])
             elif event_type == "message_end":
-                stop_reason = str(event.get("stop_reason") or "end_turn")
+                model_stop = event.get("stop_reason")
+                stop_reason = str(model_stop or "end_turn")
             elif event_type == "usage":
                 usage = Usage.from_mapping(event.get("usage") or {})
                 turn_usage = turn_usage + usage
@@ -140,7 +173,14 @@ async def query(
 
         total_usage = total_usage + turn_usage
         tool_calls = _finalize_tool_calls(tool_states)
-        assistant_message = Message(role="assistant", content=text, tool_calls=tool_calls)
+        final_content = text
+        final_has_tool_calls = bool(tool_states) or model_stop == "tool_use"
+        final_model_stop = model_stop
+        assistant_message = Message(
+            role="assistant", content=text, tool_calls=tool_calls,
+            contains_external_content=security.has_external_content,
+            source_ids=tuple(web_task.observed_sources),
+        )
         if thinking and text:
             assistant_message.content = text
         elif thinking:
@@ -172,21 +212,32 @@ async def query(
         injection_target = load_skill_ids[-1] if load_skill_ids else ""
         injected = False
         for result in tool_results:
+            web_task.observed_sources.update(dict.fromkeys(result.source_ids))
             yield {
                 "type": "tool_result",
                 "name": _tool_name_by_id(tool_calls, result.tool_use_id or ""),
                 "result": result.content,
                 "is_error": result.is_error,
+                "source": result.source,
+                "source_ids": list(result.source_ids),
+                "contains_external_content": result.contains_external_content,
+                "error_code": result.error_code,
+                "metadata": result.metadata,
             }
-            model_content = result.content
+            skill_instructions = None
             if loaded_skill_context and result.tool_use_id == injection_target:
-                model_content = f"{model_content}\n\n{loaded_skill_context}"
+                skill_instructions = loaded_skill_context
                 injected = True
             messages.append(
                 Message(
                     role="tool",
-                    content=model_content,
+                    content=result.content,
                     tool_call_id=result.tool_use_id,
+                    source=result.source,
+                    contains_external_content=result.contains_external_content,
+                    source_ids=result.source_ids,
+                    error_code=result.error_code,
+                    skill_instructions=skill_instructions,
                 )
             )
         if loaded_skill_context and not injected:
@@ -235,6 +286,11 @@ async def query(
         "usage": total_usage.to_dict(),
         "stop_reason": guard.stop_reason or "end_turn",
         "messages": messages,
+        "has_external_content": security.has_external_content,
+        "final_assistant_content": final_content,
+        "final_assistant_has_tool_calls": final_has_tool_calls,
+        "final_response_complete": final_model_stop == "end_turn" and not final_has_tool_calls,
+        "final_model_stop_reason": final_model_stop,
     }
     costs = _calculate_costs(llm_client, total_usage)
     if costs:

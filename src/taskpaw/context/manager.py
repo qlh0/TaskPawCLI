@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from taskpaw.types import Message
 
@@ -138,7 +138,12 @@ class ContextWindowManager:
         compacted: list[Message] = []
         if older:
             compacted.append(
-                Message(role="assistant", content=self._summarize(older, self.summary_max_chars))
+                Message(
+                    role="assistant", content=self._summarize(older, self.summary_max_chars),
+                    source="conversation_summary",
+                    contains_external_content=any(m.contains_external_content for m in older),
+                    source_ids=tuple(dict.fromkeys(sid for m in older for sid in m.source_ids)),
+                )
             )
         compacted.extend(recent)
         compacted = self._truncate_tool_payloads(compacted)
@@ -196,13 +201,15 @@ class ContextWindowManager:
                 continue
             content = message.content
             if isinstance(content, str):
-                if content.startswith(CLEARED_TOOL_RESULT) or content.strip() == "":
+                skill = message.skill_instructions or ""
+                if content.startswith(CLEARED_TOOL_RESULT) or not (content.strip() or skill):
                     continue
-                if len(content) < self.tool_result_min_chars:
+                if len(content) + len(skill) < self.tool_result_min_chars:
                     continue
 
             before_tokens = estimate_message_tokens(message)
             message.content = CLEARED_TOOL_RESULT
+            message.skill_instructions = None
             after_tokens = estimate_message_tokens(message)
             total -= max(0, before_tokens - after_tokens)
             cleared += 1
@@ -245,6 +252,8 @@ class ContextWindowManager:
             text = _message_text(message)
             if text.strip() == CLEARED_TOOL_RESULT:
                 continue
+            if message.skill_instructions:
+                text += "\n\n" + message.skill_instructions
             text = re.sub(r"\s+", " ", text).strip()
             if not text and message.tool_calls:
                 text = json.dumps(message.tool_calls, ensure_ascii=False)
@@ -260,16 +269,15 @@ class ContextWindowManager:
         result: list[Message] = []
         for message in messages:
             clone = _copy_message(message)
-            if (
-                clone.role == "tool"
-                and isinstance(clone.content, str)
-                and len(clone.content) > self.tool_result_max_chars
-            ):
-                removed = len(clone.content) - self.tool_result_max_chars
-                clone.content = (
-                    clone.content[: self.tool_result_max_chars]
-                    + f"\n...[tool result truncated; {removed} characters omitted]"
-                )
+            if clone.role == "tool" and isinstance(clone.content, str):
+                limit = self.tool_result_max_chars
+                skill = clone.skill_instructions or ""
+                removed = len(clone.content) + len(skill) - limit
+                if removed > 0:
+                    remaining = max(0, limit - len(clone.content))
+                    clone.content = clone.content[:limit]
+                    clone.skill_instructions = skill[:remaining] or None
+                    clone.content += f"\n...[tool result truncated; {removed} characters omitted]"
             result.append(clone)
         return result
 
@@ -301,7 +309,7 @@ class ContextWindowManager:
 
 
 def estimate_message_tokens(message: Message) -> int:
-    content = _message_text(message)
+    content = _message_text(message.for_model())
     tool_calls = (
         json.dumps(message.tool_calls, ensure_ascii=False, separators=(",", ":"))
         if message.tool_calls
@@ -333,10 +341,4 @@ def _copy_message(message: Message) -> Message:
     content = (
         message.content if isinstance(message.content, str) else [dict(x) for x in message.content]
     )
-    return Message(
-        role=message.role,
-        content=content,
-        name=message.name,
-        tool_call_id=message.tool_call_id,
-        tool_calls=[dict(call) for call in message.tool_calls],
-    )
+    return replace(message, content=content, tool_calls=[dict(call) for call in message.tool_calls])

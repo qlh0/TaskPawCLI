@@ -114,6 +114,21 @@ def test_runtime_thread_history_persists_between_turns(tmp_path, monkeypatch):
     ]
 
 
+def test_runtime_persists_external_state_and_handles_legacy_threads(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    config = load_config(project_root=tmp_path)
+    server = RuntimeApiServer(cwd=str(tmp_path), config=config, api_key="test-key")
+    first, second = server._create_thread(), server._create_thread()
+    state = server._session_safety(first)
+    assert state is server._session_safety(first) and not state.has_external_content
+    state.mark_external()
+    restarted = RuntimeApiServer(cwd=str(tmp_path), config=config, api_key="test-key")
+    assert restarted._session_safety(first).has_external_content
+    assert not restarted._session_safety(second).has_external_content
+    assert restarted._session_safety("legacy").has_external_content
+
+
 def test_runtime_routes_react_plan_and_team_modes():
     class Engine:
         def ask(self, message, history=None):

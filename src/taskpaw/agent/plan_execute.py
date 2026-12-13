@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from inspect import isawaitable
 from typing import Any
 
 from taskpaw.agent.query import query
+from taskpaw.agent.scheduling import select_ready_steps
 from taskpaw.config import TaskPawConfig
 from taskpaw.llm.base import LlmClient
 from taskpaw.plan import (
@@ -17,15 +19,16 @@ from taskpaw.plan import (
     PlanStatus,
     Task,
     TaskStatus,
-    resources_conflict,
 )
 from taskpaw.plan.store import PlanStore
 from taskpaw.plan.verifier import TaskVerifier
+from taskpaw.policy.task_policy import TaskPolicy, TaskPolicyInit, initialize_task_policy
 from taskpaw.prompt import PromptAssembler
 from taskpaw.skill import SkillContextBuffer
 from taskpaw.snapshot import SnapshotService
 from taskpaw.tools.registry import ToolRegistry
 from taskpaw.types import Message, Usage
+from taskpaw.web.state import SessionSafety, WebTask
 
 
 @dataclass(slots=True)
@@ -55,6 +58,10 @@ class PlanExecuteAgent:
         max_task_turns: int = 8,
         plan_approval_callback: Callable[[ExecutionPlan], PlanDecision | Awaitable[PlanDecision]]
         | None = None,
+        include_execution_summary: bool = False,
+        security: SessionSafety | None = None,
+        task_policy: TaskPolicy | None | TaskPolicyInit = TaskPolicyInit.AUTO,
+        web_task: WebTask | None = None,
     ):
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -64,13 +71,27 @@ class PlanExecuteAgent:
         self.planner = planner or Planner(llm_client)
         self.max_task_turns = max_task_turns
         self.plan_approval_callback = plan_approval_callback
+        self.include_execution_summary = include_execution_summary
         self.history: list[Message] = []
+        self.security = security if security is not None else SessionSafety()
+        self._parent_web_task = web_task
+        self._web_task = WebTask(config.web, config.tools.max_concurrent_read)
+        self._user_image_input: str | None = None
+        self._running = False
+        self._parent_task_policy = task_policy
+        self._task_policy: TaskPolicy | None = None
         self.verifier = TaskVerifier(llm_client, cwd) if config.plan.verify_tasks else None
         self.store = (
             PlanStore(max_plans=config.plan.max_history_plans) if config.plan.keep_history else None
         )
 
     async def run(self, message: str) -> AsyncIterator[dict[str, Any]]:
+        if self._running:
+            raise RuntimeError("This Plan runner already has an active task.")
+        self._web_task = self._parent_web_task or self.security.start_web_task(message, self.config)
+        self._user_image_input = message if self._parent_web_task is None else None
+        if any(item.contains_external_content for item in self.history):
+            self.security.mark_external()
         snapshot = SnapshotService(self.cwd)
         with suppress(Exception):
             snapshot.create("pre-turn")
@@ -79,7 +100,12 @@ class PlanExecuteAgent:
         final_text = ""
         stop_reason = "end_turn"
         plan: ExecutionPlan | None = None
+        self._running = True
         try:
+            self._task_policy = (
+                await initialize_task_policy(self.llm_client, self.tool_registry, message)
+                if self._parent_task_policy is TaskPolicyInit.AUTO else self._parent_task_policy
+            )
             yield {"type": "text_delta", "text": f"正在规划任务：{message}\n\n"}
             yield {"type": "plan_status", "phase": "planning"}
             async for event in self.planner.stream_plan(message):
@@ -195,7 +221,9 @@ class PlanExecuteAgent:
             self._store_finish(plan, stop_reason=stop_reason, total_usage=total_usage)
             self.history = [
                 Message(role="user", content=message),
-                Message(role="assistant", content=final_text),
+                Message(role="assistant", content=final_text,
+                        contains_external_content=self.security.has_external_content,
+                        source_ids=tuple(self._web_task.observed_sources)),
             ]
         except Exception as exc:  # noqa: BLE001
             if plan is not None:
@@ -204,6 +232,8 @@ class PlanExecuteAgent:
             yield {"type": "error", "error": exc}
             return
         finally:
+            self._task_policy = None
+            self._running = False
             with suppress(Exception):
                 snapshot.create("post-turn")
         done: dict[str, Any] = {
@@ -213,7 +243,22 @@ class PlanExecuteAgent:
             "usage": total_usage.to_dict(),
             "stop_reason": stop_reason,
             "messages": self.history,
+            "has_external_content": self.security.has_external_content,
         }
+        if self.include_execution_summary:
+            done["plan_status"] = plan.status.value
+            done["plan_tasks"] = [
+                {
+                    "id": task.id,
+                    "description": task.description,
+                    "status": task.status.value,
+                    "result": task.result,
+                    "error": task.error,
+                    "contains_external_content": self.security.has_external_content,
+                    "source_ids": list(self._web_task.observed_sources),
+                }
+                for task in plan.all_tasks()
+            ]
         costs = _calculate_costs(self.llm_client, total_usage)
         if costs:
             done["cost"] = costs
@@ -262,6 +307,9 @@ class PlanExecuteAgent:
             )
 
     async def _execute_plan(self, plan: ExecutionPlan) -> AsyncIterator[dict[str, Any]]:
+        if any(task.result for task in plan.all_tasks()):
+            self.security.mark_external()
+            self._web_task.budget_unknown = True
         yield {"type": "text_delta", "text": "开始执行计划……\n\n"}
         yield {"type": "plan_status", "phase": "execution"}
         plan.mark_started()
@@ -286,23 +334,16 @@ class PlanExecuteAgent:
                             continue
                     break
 
-                in_flight: set[str] = set()
-                for task_id in running:
-                    in_flight |= plan.tasks[task_id].effective_resources()
-                admitted: list[str] = []
-                for task in ready:
-                    if max_parallel and len(running) >= max_parallel:
-                        break
-                    if task.id in running:
-                        continue
-                    if resources_conflict(task.effective_resources(), in_flight):
-                        continue
+                occupied = {
+                    task_id: plan.tasks[task_id].effective_resources() for task_id in running
+                }
+                selected, _ = select_ready_steps(ready, occupied, max_parallel)
+                for task, _ in selected:
                     running[task.id] = asyncio.create_task(
                         self._pump_task_events(plan, task, queue)
                     )
-                    in_flight |= task.effective_resources()
-                    admitted.append(task.id)
 
+                admitted = [task.id for task, _ in selected]
                 if admitted:
                     yield {
                         "type": "plan_schedule",
@@ -602,13 +643,14 @@ class PlanExecuteAgent:
         stream_usage = Usage()
         turns = 0
         stop_reason = "end_turn"
-        user_message = _task_context(plan, task)
+        user_message = _task_context(plan, task, external=self.security.has_external_content)
         if retry_context:
             user_message = f"{user_message}\n\n{retry_context}"
         try:
             async for event in query(
                 llm_client=self.llm_client,
                 tool_registry=self.tool_registry,
+                task_policy=self._task_policy,
                 system_prompt=self._task_system_prompt(plan, task),
                 user_message=user_message,
                 history=[],
@@ -618,6 +660,10 @@ class PlanExecuteAgent:
                 # Parallel plan tasks must never share one-shot Skill context.
                 skill_context_buffer=SkillContextBuffer(),
                 max_turns=self.max_task_turns,
+                security=self.security,
+                web_task=self._web_task,
+                synthetic_input=True,
+                user_image_input=self._user_image_input,
             ):
                 event_type = event.get("type")
                 if event_type == "text_delta":
@@ -717,7 +763,7 @@ def _executable_tasks_in_order(plan: ExecutionPlan) -> list[Task]:
     return [plan.tasks[task_id] for task_id in plan.execution_order() if task_id in executable_ids]
 
 
-def _task_context(plan: ExecutionPlan, task: Task) -> str:
+def _task_context(plan: ExecutionPlan, task: Task, *, external: bool = False) -> str:
     lines = [
         f"目标：{plan.goal}",
         f"当前任务 [{task.id}]：{task.description}",
@@ -727,7 +773,12 @@ def _task_context(plan: ExecutionPlan, task: Task) -> str:
     for dep_id in task.dependencies:
         dep = plan.get_task(dep_id)
         if dep and dep.status == TaskStatus.COMPLETED:
-            lines.append(f"- [{dep.id}] {dep.description}: {_preview(dep.result, 800)}")
+            result = _preview(dep.result, 800)
+            if external:
+                result = json.dumps(
+                    {"contains_external_content": True, "content": result}, ensure_ascii=False,
+                )
+            lines.append(f"- [{dep.id}] {dep.description}: {result}")
     return "\n".join(lines)
 
 

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 
-from taskpaw.config import load_config
+import pytest
+
+from taskpaw.config import config_to_public_dict, load_config
 
 
 def test_config_precedence(tmp_path, monkeypatch):
@@ -40,3 +42,21 @@ def test_provider_specific_api_key(tmp_path, monkeypatch):
     config = load_config(project_root=tmp_path)
 
     assert config.llm.api_key == "deepseek-key"
+
+
+def test_web_configuration_merges_with_old_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    config = load_config(tmp_path, overrides={"web": {"max_redirects": 0}}, env={})
+    assert config.web.max_redirects == 0
+    assert config.web.max_http_attempts == 30
+    assert config_to_public_dict(config)["web"]["max_response_bytes"] == 2 * 1024**2
+
+
+@pytest.mark.parametrize(
+    "override", [{"request_deadline": float("nan")}, {"max_search_calls": True}],
+)
+def test_invalid_web_configuration_is_rejected(tmp_path, monkeypatch, override):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    with pytest.raises(ValueError, match=r"web\."):
+        load_config(tmp_path, overrides={"web": override}, env={})
